@@ -26,7 +26,7 @@ function validSubscription(sub) {
   } catch { return false; }
 }
 
-async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, download = false } = {}) {
+async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, download = false, method = req.method } = {}) {
   const directory = await fs.promises.lstat(root, { bigint: true });
   if (!directory.isDirectory()) throw Object.assign(new Error('Invalid share directory'), { status: 400 });
   if (req.aborted || res.destroyed) return;
@@ -39,7 +39,7 @@ async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEn
     headers['content-length'] = req.headers['content-length'];
   }
   const upstream = http.request({
-    hostname: '127.0.0.1', port, method: download ? 'POST' : req.method,
+    hostname: '127.0.0.1', port, method,
       path: upstreamPath, headers
   }, incoming => {
     incoming.on('error', error => res.destroy(error));
@@ -95,7 +95,7 @@ function forwardRustFolders(req, res, root, port, directory, name) {
 
 function forwardRustDownload(req, res, root, port, paths) {
   const payload = Buffer.from(JSON.stringify({ paths }));
-  return forwardRust(req, res, root, port, '/internal/download', { payload, download: true });
+  return forwardRust(req, res, root, port, '/internal/download', { payload, download: true, method: 'POST' });
 }
 
 function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
@@ -214,6 +214,10 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     copy: rustUploadPort && ((req, res, directory, paths, name) =>
       forwardRust(req, res, watchDir, Number(rustUploadPort), '/internal/copy', {
         payload: Buffer.from(JSON.stringify({ directory, paths, name }))
+      })),
+    trash: rustUploadPort && ((req, res, command) =>
+      forwardRust(req, res, watchDir, Number(rustUploadPort), '/internal/trash', {
+        method: 'POST', payload: Buffer.from(JSON.stringify(command))
       }))
   }));
   app.get('/version', (req, res) => res.json({ version: require('./package.json').version }));

@@ -1,5 +1,6 @@
 //! File storage shared by the Rust application entry points.
 pub mod archive;
+pub mod trash;
 use std::collections::HashSet;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read};

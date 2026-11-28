@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use airdrop_workspace::{Workspace, archive, shared_path};
+use airdrop_workspace::{Workspace, archive, shared_path, trash};
 use axum::body::Body;
 use axum::extract::{Path, State, rejection::PathRejection};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
@@ -23,6 +23,7 @@ struct Server {
     directory_identity: String,
     origin: String,
     file_operations: Arc<Semaphore>,
+    trash_lock: std::sync::Mutex<()>,
 }
 
 #[tokio::main]
@@ -50,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         origin: format!("http://{authority}"),
         authority,
         file_operations: Arc::new(Semaphore::new(8)),
+        trash_lock: std::sync::Mutex::new(()),
     });
     println!("Listening on {}", state.origin);
     axum::serve(
@@ -62,6 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/download", post(download))
             .route("/internal/move", post(move_files))
             .route("/internal/copy", post(copy_files))
+            .route("/internal/trash", post(trash_operation))
             .route("/internal/folders", get(folders).post(folders))
             .route("/internal/folders/{directory}", get(folders).post(folders))
             .with_state(state),
@@ -333,6 +336,69 @@ async fn copy_files(
         }
         Ok(Err(error)) if error.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error()) => {
             problem(StatusCode::INSUFFICIENT_STORAGE, "File operation failed")
+        }
+        _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum TrashRequest {
+    List,
+    Move { paths: Vec<String> },
+    Restore { id: String },
+    Delete { ids: Vec<String> },
+}
+
+async fn trash_operation(
+    State(state): State<Arc<Server>>,
+    headers: HeaderMap,
+    uri: Uri,
+    request: Result<Json<TrashRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
+    }
+    let Ok(Json(request)) = request else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid trash request");
+    };
+    let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent file operations",
+        );
+    };
+    match tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let _permit = permit;
+        let _lock = state
+            .trash_lock
+            .lock()
+            .map_err(|_| io::Error::other("trash lock poisoned"))?;
+        let root = &state.workspace;
+        match request {
+            TrashRequest::List => Ok(json!({ "entries": trash::list(root)? })),
+            TrashRequest::Move { paths } => {
+                Ok(json!({ "results": trash::move_to_trash(root, &paths)? }))
+            }
+            TrashRequest::Restore { id } => Ok(json!(trash::restore(root, &id)?)),
+            TrashRequest::Delete { ids } => {
+                trash::delete(root, &ids)?;
+                Ok(json!({ "ok": true }))
+            }
+        }
+    })
+    .await
+    {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => problem(
+            StatusCode::NOT_FOUND,
+            "Trash item or shared folder not found",
+        ),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+            problem(StatusCode::BAD_REQUEST, &error.to_string())
+        }
+        Ok(Err(error)) if matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::NOTDIR.raw_os_error() || code == rustix::io::Errno::LOOP.raw_os_error()) => {
+            problem(StatusCode::BAD_REQUEST, "Invalid trash path")
         }
         _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
     }

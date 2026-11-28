@@ -138,7 +138,7 @@ test('sending an existing file back to its own folder does not create a duplicat
  const results=await require('../lib/transfer').sendFiles(root,[path.join(root,'same.txt')]);assert.equal(results[0].unchanged,true);assert.deepEqual(await fs.readdir(root),['same.txt']);
 });
 
-test('Rust-backed explorer uses the gateway for folders, uploads, archive downloads, moves and copies', {
+test('Rust-backed explorer uses the gateway for folders, uploads, downloads, moves, copies and trash', {
   skip: !process.env.AIRDROP_TEST_RUST_HTTP,
   timeout: 10000
 }, async t => {
@@ -279,4 +279,35 @@ test('Rust-backed explorer uses the gateway for folders, uploads, archive downlo
   const rootFiles = await fs.readdir(root);
   assert.ok(!rootFiles.includes('Hatalı') && !rootFiles.some(name => name.startsWith('.airdrop-copy-')));
   assert.equal((await copy('', ['Belgeler/outside'], 'Bağlantı')).status, 400);
+  const trashRequest = (route, body) => fetch(base + '/trash' + route, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  await fs.writeFile(path.join(root, 'Belgeler', 'eski.txt'), 'legacy bytes');
+  const [legacy] = await explorer.trash(root, ['Belgeler/eski.txt']);
+  assert.equal(legacy.ok, true);
+  const trashList = () => fetch(base + '/trash').then(response => response.json());
+  assert.deepEqual((await trashList()).entries.map(entry => entry.id), [legacy.id]);
+  await fs.writeFile(path.join(root, 'Belgeler', 'eski.txt'), 'new bytes');
+  const restored = await trashRequest('/' + legacy.id + '/restore', {});
+  assert.equal(restored.status, 200);
+  assert.deepEqual(await restored.json(), { name: 'eski (1).txt', path: 'Belgeler/eski (1).txt' });
+  assert.equal(await fs.readFile(path.join(root, 'Belgeler/eski (1).txt'), 'utf8'), 'legacy bytes');
+  assert.equal(await fs.readFile(path.join(root, 'Belgeler/eski.txt'), 'utf8'), 'new bytes');
+  assert.equal((await trashRequest('/' + legacy.id + '/restore', {})).status, 404);
+
+  const trashed = await trashRequest('', { paths: ['Kopya', 'Kopya (1)', 'Belgeler/outside'] });
+  const { results } = await trashed.json();
+  assert.deepEqual(results.map(record => record.ok), [true, true, false]);
+  assert.equal(results[0].type, 'directory');
+  assert.deepEqual(new Set((await explorer.trashList(root)).map(entry => entry.id)), new Set(results.slice(0, 2).map(entry => entry.id)));
+  const oldRestore = await explorer.restore(root, results[0].id);
+  assert.equal(oldRestore.path, 'Kopya');
+  assert.equal(await fs.readFile(path.join(root, 'Kopya/İç/ü.txt'), 'utf8'), 'new');
+  await fs.writeFile(path.join(temp, 'external.txt'), 'keep');
+  await fs.symlink(path.join(temp, 'external.txt'), path.join(root, '.airdrop-trash', results[1].id, 'item', 'outside'));
+  const deleted = await trashRequest('/delete', { ids: [results[1].id, results[1].id] });
+  assert.deepEqual(await deleted.json(), { ok: true });
+  assert.equal(await fs.readFile(path.join(temp, 'external.txt'), 'utf8'), 'keep');
+  assert.deepEqual((await trashList()).entries, []);
+  assert.equal((await trashRequest('/delete', { ids: ['../Belgeler'] })).status, 400);
 });
