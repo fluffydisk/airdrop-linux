@@ -16,11 +16,28 @@ cargo test --locked
 
 Kütüphane mevcut paylaşım dizinindeki normal dosyaları okur. Dosya adlarını UTF-8 olarak alır ve mevcut `ad (1).uzantı` davranışını kullanır. Yükleme tamamlanınca dosyayı aynı dosya sistemi üzerinde tek bir bağlantı işlemiyle yayımlar. Dizin tanıtıcısını açık tutar, dosya okurken sembolik bağlantıları izlemez ve eşzamanlı yayınlarda mevcut dosyaların üzerine yazmaz. Geçici dosyalar için Linux'ta `/proc/self/fd` ve çıktı dosya sisteminde sabit bağlantı desteği gerekir. Bu çalışma alanı mevcut uygulama paketlerine henüz bağlanmadı.
 
+## HTTP yüklemesini deneme
+
+`airdrop-http`, Rust dosya çekirdeğini mevcut `PUT /files/{name}` sözleşmesine bağlayan yerel servistir. Geçici bir dizinle başlat.
+
+```sh
+cargo build --locked
+target/debug/airdrop-http "$(mktemp -d)"
+```
+
+İkinci terminalden gönder.
+
+```sh
+printf 'Merhaba\n' | curl --fail-with-body -X PUT --data-binary @- http://127.0.0.1:6002/files/not.txt
+```
+
+Başarılı yükleme HTTP 201 ve `{"name":"not.txt","size":8}` döndürür. Servis yalnızca `127.0.0.1` üzerinde dinler ve doğrudan bu adresi kullanmanı bekler. Kurulu uygulamanın HTTP geçidi henüz bu servise yönlenmiyor.
+
 ## Geçiş sırası
 
 | Bileşen | Rust'ta teslimat ve doğrulama |
 | --- | --- |
-| Yerel depolama ve servis | Dosya çekirdeğini HTTP uçlarına bağla. Mevcut API yanıtlarını ve disk yerleşimini karşılaştır. Ardından clipboard, arşiv, misafir paylaşımı, bildirim ve bağlantı yönetimini taşı. |
+| Yerel depolama ve servis | Yükleme ucu bağımsız Rust servisinde çalışıyor. Mevcut HTTP geçidine bağlarken API yanıtlarını ve disk yerleşimini karşılaştır. Ardından clipboard, arşiv, misafir paylaşımı, bildirim ve bağlantı yönetimini taşı. |
 | Cihazlar arası aktarım | Eşleştirme, açık kullanıcı onayı, şifreleme, iptal, aktarım geçmişi ve kesintiden sonra devam etme davranışını koru. Mevcut Rust Quick Share çekirdeğiyle paketlenmiş Linux uygulamasını S24+ üzerinde iki yönde doğrula. |
 | Apple AirDrop | Ayrı bir Rust aktarım sağlayıcısı olarak geliştir. Mevcut AirDrop test aracıyla önce AWDL keşfini ve iPad Air 5 uyumunu ölç. Desteklenen donanımda kullanıcı onayıyla çift yönlü aktarımı doğrula. |
 | Masaüstü ve web | Masaüstünde Rust uygulaması, tarayıcıda Rust/Wasm istemcisi oluştur. Dosya seçimi, yerel paylaşım, clipboard, bağlantı ve güncelleme akışlarını mevcut giriş noktalarıyla karşılaştır. Tarayıcıya özgü bağlantı kodu derleme sırasında üretilebilir. |

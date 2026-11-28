@@ -1,0 +1,128 @@
+use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use airdrop_workspace::Workspace;
+use axum::body::Body;
+use axum::extract::{Path, State, rejection::PathRejection};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::put;
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use serde_json::json;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio_util::io::{StreamReader, SyncIoBridge};
+
+struct Server {
+    workspace: Workspace,
+    authority: String,
+    origin: String,
+    uploads: Arc<Semaphore>,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let usage = "Usage: airdrop-http DIRECTORY [PORT]";
+    let directory = args.next().ok_or(usage)?;
+    if directory == "--help" && args.len() == 0 {
+        println!("{usage}");
+        return Ok(());
+    }
+    let port = match args.next() {
+        Some(value) => value.to_str().ok_or(usage)?.parse()?,
+        None => 6002,
+    };
+    if args.len() != 0 {
+        return Err(usage.into());
+    }
+    let workspace = Workspace::open(&PathBuf::from(directory))?;
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
+    let authority = listener.local_addr()?.to_string();
+    let state = Arc::new(Server {
+        workspace,
+        origin: format!("http://{authority}"),
+        authority,
+        uploads: Arc::new(Semaphore::new(8)),
+    });
+    println!("Listening on {}", state.origin);
+    axum::serve(
+        listener,
+        Router::new()
+            .route("/files/{name}", put(upload))
+            .with_state(state),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn upload(
+    State(state): State<Arc<Server>>,
+    path: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    // Accept only the actual loopback authority to prevent DNS rebinding.
+    if headers
+        .get(header::HOST)
+        .is_none_or(|host| host != state.authority.as_str())
+        || headers
+            .get_all(header::ORIGIN)
+            .iter()
+            .any(|origin| origin != state.origin.as_str())
+    {
+        return problem(StatusCode::FORBIDDEN, "Origin not allowed");
+    }
+    let Ok(Path(name)) = path else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid file name");
+    };
+    let Ok(permit) = Arc::clone(&state.uploads).try_acquire_owned() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent uploads",
+        );
+    };
+
+    // Bound the wait for each chunk while letting the HTTP parser report
+    // truncated bodies. A stream error causes Workspace to discard staging.
+    let stream = futures_util::stream::unfold(body.into_data_stream(), |mut body| async {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), body.next()).await {
+            Ok(next) => next.map(|chunk| {
+                (
+                    chunk.map_err(|error| io::Error::new(io::ErrorKind::UnexpectedEof, error)),
+                    body,
+                )
+            }),
+            Err(_) => Some((Err(io::ErrorKind::TimedOut.into()), body)),
+        }
+    });
+    let reader = SyncIoBridge::new(StreamReader::new(Box::pin(stream)));
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        state.workspace.publish(&name, reader)
+    })
+    .await
+    {
+        Ok(Ok(stored)) => (StatusCode::CREATED, Json(stored)).into_response(),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+            problem(StatusCode::BAD_REQUEST, "Invalid file name")
+        }
+        Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            problem(StatusCode::BAD_REQUEST, "Incomplete upload")
+        }
+        Ok(Err(error)) if error.kind() == io::ErrorKind::TimedOut => {
+            problem(StatusCode::REQUEST_TIMEOUT, "Upload timed out")
+        }
+        Ok(Err(error)) if error.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error()) => {
+            problem(StatusCode::INSUFFICIENT_STORAGE, "File operation failed")
+        }
+        _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
+    }
+}
+
+fn problem(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
