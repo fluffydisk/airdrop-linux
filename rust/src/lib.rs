@@ -1,4 +1,5 @@
 //! File storage shared by the Rust application entry points.
+pub mod archive;
 use std::fs::{File, Permissions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;

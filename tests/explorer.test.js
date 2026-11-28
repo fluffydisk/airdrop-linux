@@ -138,7 +138,7 @@ test('sending an existing file back to its own folder does not create a duplicat
  const results=await require('../lib/transfer').sendFiles(root,[path.join(root,'same.txt')]);assert.equal(results[0].unchanged,true);assert.deepEqual(await fs.readdir(root),['same.txt']);
 });
 
-test('Rust-backed explorer uses the gateway for folders, uploads and single-file downloads', {
+test('Rust-backed explorer uses the gateway for folders, uploads and archive downloads', {
   skip: !process.env.AIRDROP_TEST_RUST_HTTP,
   timeout: 10000
 }, async t => {
@@ -225,4 +225,15 @@ test('Rust-backed explorer uses the gateway for folders, uploads and single-file
   const archive = await download({ path: 'Belgeler/İç' });
   assert.equal(archive.headers.get('content-type'), 'application/zip');
   assert.ok((await JSZip.loadAsync(await archive.arrayBuffer())).file(document));
+  const multi = await post({ paths: ['Belgeler/İç', document, 'Belgeler/A.txt', 'Belgeler/A.txt'] });
+  assert.equal(multi.status, 200);
+  assert.match(multi.headers.get('content-disposition'), /airdrop-\d+\.zip/);
+  const zip = await JSZip.loadAsync(await multi.arrayBuffer());
+  assert.deepEqual(await zip.file(document).async('nodebuffer'), Buffer.from([0, 128, 255]));
+  assert.equal(await zip.file('Belgeler/A.txt').async('string'), 'abc');
+  assert.equal((await download({ path: 'Belgeler' })).status, 400);
+  await fs.rm(path.join(root, 'Belgeler', 'outside'));
+  const withHidden = await JSZip.loadAsync(await (await download({ path: 'Belgeler' })).arrayBuffer());
+  assert.equal(withHidden.file('Belgeler/.hidden'), null);
+  assert.ok(withHidden.files['Belgeler/İç (1)/'].dir);
 });

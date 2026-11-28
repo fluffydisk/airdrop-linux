@@ -4,12 +4,12 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use airdrop_workspace::{Workspace, shared_path};
+use airdrop_workspace::{Workspace, archive, shared_path};
 use axum::body::Body;
 use axum::extract::{Path, State, rejection::PathRejection};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::json;
@@ -22,7 +22,7 @@ struct Server {
     authority: String,
     directory_identity: String,
     origin: String,
-    uploads: Arc<Semaphore>,
+    file_operations: Arc<Semaphore>,
 }
 
 #[tokio::main]
@@ -49,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         workspace,
         origin: format!("http://{authority}"),
         authority,
-        uploads: Arc::new(Semaphore::new(8)),
+        file_operations: Arc::new(Semaphore::new(8)),
     });
     println!("Listening on {}", state.origin);
     axum::serve(
@@ -59,8 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/files/{name}", put(upload))
             .route("/internal/explorer/{name}", put(upload))
             .route("/internal/explorer/{name}/{directory}", put(upload))
-            .route("/internal/download/{name}", get(download))
-            .route("/internal/download/{name}/{directory}", get(download))
+            .route("/internal/download", post(download))
             .route("/internal/folders", get(folders).post(folders))
             .route("/internal/folders/{directory}", get(folders).post(folders))
             .with_state(state),
@@ -85,7 +84,7 @@ async fn upload(
     let name = parameters.remove("name").unwrap_or_default();
     let directory = parameters.remove("directory").unwrap_or_default();
     let explorer = uri.path().starts_with("/internal/explorer/");
-    let Ok(permit) = Arc::clone(&state.uploads).try_acquire_owned() else {
+    let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "Too many concurrent uploads",
@@ -150,49 +149,103 @@ async fn upload(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct DownloadRequest {
+    paths: Vec<String>,
+}
+
 async fn download(
     State(state): State<Arc<Server>>,
-    path: Result<Path<HashMap<String, String>>, PathRejection>,
     headers: HeaderMap,
     uri: Uri,
+    request: Result<Json<DownloadRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Some(response) = reject_request(&state, &headers, &uri) {
         return response;
     }
-    let Ok(Path(mut parameters)) = path else {
-        return problem(StatusCode::BAD_REQUEST, "Invalid shared path");
+    let Ok(Json(request)) = request else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid download selection");
     };
-    let name = parameters.remove("name").unwrap_or_default();
-    let directory = parameters.remove("directory").unwrap_or_default();
-    match tokio::task::spawn_blocking(move || {
-        if directory.is_empty() {
-            state.workspace.open_file(&name)
-        } else {
-            state.workspace.subdirectory(&directory)?.open_file(&name)
-        }
-    })
-    .await
-    {
-        Ok(Ok(file)) => (
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(file))),
-        )
-            .into_response(),
-        // The gateway still prepares archives when a directory is selected.
-        Ok(Err(error)) if error.kind() == io::ErrorKind::IsADirectory => {
-            problem(StatusCode::CONFLICT, "Directory requires an archive")
-        }
+    let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent file operations",
+        );
+    };
+    let result =
+        tokio::task::spawn_blocking(move || archive::collect(&state.workspace, &request.paths))
+            .await;
+    let mut entries = match result {
+        Ok(Ok(entries)) => entries,
         Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
-            problem(StatusCode::NOT_FOUND, "Shared file not found")
+            return problem(StatusCode::NOT_FOUND, "Shared file not found");
         }
         Ok(Err(error))
             if error.kind() == io::ErrorKind::InvalidInput
                 || matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::NOTDIR.raw_os_error() || code == rustix::io::Errno::LOOP.raw_os_error()) =>
         {
-            problem(StatusCode::BAD_REQUEST, "Invalid shared path")
+            return problem(StatusCode::BAD_REQUEST, "Invalid shared path");
         }
-        _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
+        _ => return problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
+    };
+    if entries.len() == 1 && entries[0].file.is_some() {
+        let entry = entries.pop().expect("one entry");
+        let file = tokio::fs::File::from_std(entry.file.expect("regular file"));
+        let name = entry.name.rsplit('/').next().expect("file name");
+        let disposition = format!("attachment; filename*=UTF-8''{}", encode_filename(name));
+        let stream = ReaderStream::new(file).map(move |chunk| {
+            let _ = &permit;
+            chunk
+        });
+        return (
+            [
+                (header::CONTENT_DISPOSITION, disposition),
+                (header::CONTENT_TYPE, "application/octet-stream".into()),
+            ],
+            Body::from_stream(stream),
+        )
+            .into_response();
     }
+    let (output, input) = tokio::io::duplex(64 * 1024);
+    let writer = SyncIoBridge::new(output);
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        archive::write(entries, writer).map_err(io::Error::other)
+    });
+    let stream = ReaderStream::new(input).chain(futures_util::stream::once(async move {
+        task.await.map_err(io::Error::other)??;
+        Ok(axum::body::Bytes::new())
+    }));
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    (
+        [
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=airdrop-{timestamp}.zip"),
+            ),
+            (header::CONTENT_TYPE, "application/zip".into()),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+fn encode_filename(name: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 15) as usize] as char);
+        }
+    }
+    encoded
 }
 
 fn reject_request(state: &Server, headers: &HeaderMap, uri: &Uri) -> Option<Response> {
