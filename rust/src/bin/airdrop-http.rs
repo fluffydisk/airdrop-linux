@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use airdrop_workspace::{Workspace, archive, clipboard, shared_path, trash};
+use airdrop_workspace::{Workspace, archive, clipboard, shared_path, snapshot, trash};
 use axum::body::Body;
 use axum::extract::{Path, State, rejection::PathRejection};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
@@ -83,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/move", post(move_files))
             .route("/internal/copy", post(copy_files))
             .route("/internal/trash", post(trash_operation))
+            .route("/internal/snapshot", get(notification_snapshot))
             .route(
                 "/internal/clipboard",
                 get(clipboard_text)
@@ -574,6 +575,31 @@ async fn clipboard_text(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Clipboard operation failed",
         ),
+    }
+}
+
+async fn notification_snapshot(
+    State(state): State<Arc<Server>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
+    }
+    let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent file operations",
+        );
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        snapshot::scan(&state.workspace)
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+        _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File scan failed"),
     }
 }
 

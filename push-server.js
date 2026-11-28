@@ -27,12 +27,26 @@ function validSubscription(sub) {
   } catch { return false; }
 }
 
-async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, download = false, method = req.method, onValidated } = {}) {
+async function workspaceIdentity(root) {
   const directory = await fs.promises.lstat(root, { bigint: true });
   if (!directory.isDirectory()) throw Object.assign(new Error('Invalid share directory'), { status: 400 });
+  return `${directory.dev}:${directory.ino}`;
+}
+
+async function readRustSnapshot(root, port) {
+  const response = await fetch(`http://127.0.0.1:${port}/internal/snapshot`, {
+    headers: { 'x-airdrop-workspace': await workspaceIdentity(root) },
+    signal: AbortSignal.timeout(30000)
+  });
+  if (!response.ok) throw Error('Rust file scan failed (' + response.status + ')');
+  return response.json();
+}
+
+async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, download = false, method = req.method, onValidated } = {}) {
+  const identity = await workspaceIdentity(root);
   if (req.aborted || res.destroyed) return;
 
-  const headers = { 'x-airdrop-workspace': `${directory.dev}:${directory.ino}` };
+  const headers = { 'x-airdrop-workspace': identity };
   if (payload) {
     headers['content-type'] = 'application/json';
     headers['content-length'] = payload.length;
@@ -121,7 +135,7 @@ function checkOrigin(req, res, next) {
 
 function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
   stateDir = process.env.AIRDROP_STATE_DIR || getPaths().pushState, sendNotification = (sub, data) => webpush.sendNotification(sub, data),
-  rustUploadPort = process.env.AIRDROP_RUST_UPLOAD_PORT, watch = true, stableMs = 1600, logger = console, maintenanceRoot = process.env.AIRDROP_HOME || path.dirname(watchDir) } = {}) {
+  rustUploadPort = process.env.AIRDROP_RUST_UPLOAD_PORT, readSnapshot, initialSnapshot, watch = true, stableMs = 1600, logger = console, maintenanceRoot = process.env.AIRDROP_HOME || path.dirname(watchDir) } = {}) {
   if (rustUploadPort && (!/^\d{1,5}$/.test(rustUploadPort) || Number(rustUploadPort) < 1 || Number(rustUploadPort) > 65535)) {
     throw new Error('AIRDROP_RUST_UPLOAD_PORT must be a valid local TCP port');
   }
@@ -151,7 +165,7 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     }).catch(error => logger.error('Push dispatch failed:', error.message));
     return queue;
   }
-  let seen = Object.create(null);
+  let scanning, closed = false;
   const pending = new Map();
   function snapshot() {
     const files = Object.create(null);
@@ -177,10 +191,9 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     return files;
   }
   // Baseline each startup: existing files do not generate a notification storm.
-  seen = snapshot();
+  const seen = Object.assign(Object.create(null), initialSnapshot ?? snapshot());
   saveJSON(seenFile, seen);
-  function scan(now = Date.now()) {
-    const current = snapshot();
+  function applySnapshot(current, now) {
     let changed = false;
     for (const name of Object.keys(seen)) {
       if (!Object.hasOwn(current, name)) { delete seen[name]; pending.delete(name); changed = true; }
@@ -199,8 +212,19 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     }
     if (changed) saveJSON(seenFile, seen);
   }
+  function scan(now = Date.now()) {
+    if (closed) return;
+    if (!readSnapshot) return applySnapshot(snapshot(), now);
+    if (!scanning) {
+      scanning = readSnapshot().then(current => {
+        if (!closed) applySnapshot(current, now);
+      }).finally(() => { scanning = null; });
+    }
+    return scanning;
+  }
+  const scanError = error => logger.error('File scan failed:', error.message);
   const timer = watch ? setInterval(() => {
-    try { scan(); } catch (error) { logger.error('File scan failed:', error.message); }
+    try { scan()?.catch(scanError); } catch (error) { scanError(error); }
   }, 800) : null;
   const app = express();
   app.disable('x-powered-by');
@@ -310,7 +334,7 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     if (status >= 500) logger.error(error.message);
     res.status(status).json({ error: status >= 500 ? 'File operation failed' : error.message });
   });
-  return { app, scan, notifyAll, subscribe, close: () => clearInterval(timer),
+  return { app, scan, notifyAll, subscribe, close: () => { closed = true; clearInterval(timer); },
     getSubscriptions: () => [...subscriptions], idle: () => queue };
 }
 function startRustHttp(binary, directory) {
@@ -355,7 +379,9 @@ async function main() {
       await fs.promises.mkdir(watchDir, { recursive: true });
       rust = await startRustHttp(binary, watchDir);
     }
-    service = createServer({ watchDir, rustUploadPort: rust?.port });
+    const readSnapshot = rust && (() => readRustSnapshot(watchDir, rust.port));
+    const initialSnapshot = readSnapshot && await readSnapshot();
+    service = createServer({ watchDir, rustUploadPort: rust?.port, readSnapshot, initialSnapshot });
     const { createGateway } = require('./lib/gateway');
     const gateway = createGateway({ api: service.app, uiDir: process.env.AIRDROP_UI_DIR || getPaths().ui });
     const server = gateway.listen(process.env.PORT || 6001, '127.0.0.1', () => console.log('Airdrop API listening on localhost'));
