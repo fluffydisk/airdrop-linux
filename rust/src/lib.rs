@@ -30,6 +30,43 @@ impl Workspace {
         })
     }
 
+    pub fn subdirectory(&self, relative: &str) -> io::Result<Self> {
+        if relative.is_empty() || relative.encode_utf16().count() > 4096 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid shared path",
+            ));
+        }
+        let root = self.descriptor_path().canonicalize()?;
+        let mut directory = self.directory.try_clone()?;
+        for name in relative.split('/') {
+            validate_name(name)?;
+            directory = fs::openat(
+                &directory,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?
+            .into();
+        }
+        let workspace = Self { directory };
+        if !workspace
+            .descriptor_path()
+            .canonicalize()?
+            .starts_with(root)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "folder is outside the shared root",
+            ));
+        }
+        Ok(workspace)
+    }
+
+    fn descriptor_path(&self) -> PathBuf {
+        PathBuf::from("/proc/self/fd").join(self.directory.as_raw_fd().to_string())
+    }
+
     pub fn directory_identity(&self) -> io::Result<String> {
         let metadata = self.directory.metadata()?;
         Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
@@ -57,7 +94,7 @@ impl Workspace {
         validate_name(name)?;
         // Keep staging on the same filesystem and resolve it through the held
         // directory descriptor. The temporary file is private and removed on drop.
-        let root = PathBuf::from("/proc/self/fd").join(self.directory.as_raw_fd().to_string());
+        let root = self.descriptor_path();
         let staging = tempfile::Builder::new()
             .prefix(".airdrop-")
             .permissions(Permissions::from_mode(0o700))

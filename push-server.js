@@ -26,16 +26,19 @@ function validSubscription(sub) {
   } catch { return false; }
 }
 
-async function forwardRustUpload(req, res, root, name, port) {
+async function forwardRustUpload(req, res, root, name, port, relative) {
+  if (!validName(name)) return res.status(400).json({ error: 'Invalid file name' });
   const directory = await fs.promises.lstat(root, { bigint: true });
   if (!directory.isDirectory()) throw Object.assign(new Error('Invalid share directory'), { status: 400 });
   if (req.destroyed || res.destroyed) return;
 
   const headers = { 'x-airdrop-workspace': `${directory.dev}:${directory.ino}` };
   if (req.headers['content-length'] !== undefined) headers['content-length'] = req.headers['content-length'];
+  const route = relative === undefined ? '/internal/files/' : '/internal/explorer/';
+  const suffix = relative ? '/' + encodeURIComponent(relative) : '';
   const upstream = http.request({
     hostname: '127.0.0.1', port, method: 'PUT',
-    path: '/internal/files/' + encodeURIComponent(name), headers
+    path: route + encodeURIComponent(name) + suffix, headers
   }, incoming => {
     res.status(incoming.statusCode);
     if (incoming.headers['content-type']) res.set('Content-Type', incoming.headers['content-type']);
@@ -154,7 +157,10 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
       res.once('close', release); res.once('finish', release); next();
     } catch (error) { next(error); }
   });
-  app.use('/explorer', require('./lib/explorer-api').router(watchDir));
+  app.use('/explorer', require('./lib/explorer-api').router(watchDir, {
+    upload: rustUploadPort && ((req, res, directory, name) =>
+      forwardRustUpload(req, res, watchDir, name, Number(rustUploadPort), directory))
+  }));
   app.get('/version', (req, res) => res.json({ version: require('./package.json').version }));
   app.get('/vapid-public-key', (req, res) => res.send(process.env.VAPID_PUBLIC_KEY || ''));
   app.get('/health', async (req, res) => {

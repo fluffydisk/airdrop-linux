@@ -60,3 +60,28 @@ fn simultaneous_writes_and_existing_symlink_do_not_overwrite_data() -> io::Resul
     assert_eq!(fs::read(root.path().join("target"))?, b"original");
     Ok(())
 }
+
+#[test]
+fn nested_upload_rejects_traversal_and_symlinks() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    fs::create_dir_all(root.path().join("Belgeler/İç"))?;
+    symlink(outside.path(), root.path().join("Belgeler/dış"))?;
+    let workspace = Workspace::open(root.path())?;
+    let child = workspace.subdirectory("Belgeler/İç")?;
+    child.publish("not.txt", &b"merhaba"[..])?;
+    assert_eq!(
+        fs::read(root.path().join("Belgeler/İç/not.txt"))?,
+        b"merhaba"
+    );
+    for relative in [
+        "Belgeler/../İç",
+        "Belgeler//İç",
+        "Belgeler/dış",
+        "/Belgeler",
+    ] {
+        assert!(workspace.subdirectory(relative).is_err(), "{relative}");
+    }
+    assert_eq!(fs::read_dir(outside.path())?.count(), 0);
+    Ok(())
+}

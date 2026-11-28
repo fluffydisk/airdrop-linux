@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
@@ -56,6 +57,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Router::new()
             .route("/files/{name}", put(upload))
             .route("/internal/files/{name}", put(upload))
+            .route("/internal/explorer/{name}", put(upload))
+            .route("/internal/explorer/{name}/{directory}", put(upload))
             .with_state(state),
     )
     .await?;
@@ -64,7 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn upload(
     State(state): State<Arc<Server>>,
-    path: Result<Path<String>, PathRejection>,
+    path: Result<Path<HashMap<String, String>>, PathRejection>,
     headers: HeaderMap,
     uri: Uri,
     body: Body,
@@ -87,9 +90,12 @@ async fn upload(
     {
         return problem(StatusCode::SERVICE_UNAVAILABLE, "File workspace differs");
     }
-    let Ok(Path(name)) = path else {
+    let Ok(Path(mut parameters)) = path else {
         return problem(StatusCode::BAD_REQUEST, "Invalid file name");
     };
+    let name = parameters.remove("name").unwrap_or_default();
+    let directory = parameters.remove("directory").unwrap_or_default();
+    let explorer = uri.path().starts_with("/internal/explorer/");
     let Ok(permit) = Arc::clone(&state.uploads).try_acquire_owned() else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -111,13 +117,34 @@ async fn upload(
         }
     });
     let reader = SyncIoBridge::new(StreamReader::new(Box::pin(stream)));
-    match tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || -> io::Result<_> {
         let _permit = permit;
-        state.workspace.publish(&name, reader)
+        let stored = if directory.is_empty() {
+            state.workspace.publish(&name, reader)?
+        } else {
+            state
+                .workspace
+                .subdirectory(&directory)?
+                .publish(&name, reader)?
+        };
+        if explorer {
+            Ok(json!({ "name": stored.name, "size": stored.size, "directory": directory }))
+        } else {
+            Ok(json!(stored))
+        }
     })
     .await
     {
         Ok(Ok(stored)) => (StatusCode::CREATED, Json(stored)).into_response(),
+        Ok(Err(error)) if explorer && error.kind() == io::ErrorKind::NotFound => {
+            problem(StatusCode::NOT_FOUND, "Shared folder not found")
+        }
+        Ok(Err(error))
+            if explorer
+                && matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::NOTDIR.raw_os_error() || code == rustix::io::Errno::LOOP.raw_os_error()) =>
+        {
+            problem(StatusCode::BAD_REQUEST, "Invalid shared folder")
+        }
         Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
             problem(StatusCode::BAD_REQUEST, "Invalid file name")
         }
