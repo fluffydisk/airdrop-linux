@@ -1,13 +1,13 @@
 //! File storage shared by the Rust application entry points.
 pub mod archive;
 use std::collections::HashSet;
-use std::fs::{File, Permissions};
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags};
 
 #[derive(serde::Serialize, Debug, PartialEq, Eq)]
 pub struct StoredFile {
@@ -29,6 +29,12 @@ pub struct Entry {
 pub struct MoveResult {
     pub path: String,
     pub unchanged: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct CopyResult {
+    pub name: String,
+    pub path: String,
 }
 
 pub struct Workspace {
@@ -125,6 +131,88 @@ impl Workspace {
                 Mode::RUSR | Mode::WUSR | Mode::XUSR,
             ) {
                 Ok(()) => return Ok(candidate),
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no available folder name",
+        ))
+    }
+
+    pub fn copy_files(
+        &self,
+        destination: &str,
+        paths: &[String],
+        name: &str,
+    ) -> io::Result<CopyResult> {
+        validate_name(name)?;
+        let selected = selection(paths)?;
+        let entries = archive::collect(self, paths)?;
+        let child;
+        let target = if destination.is_empty() {
+            self
+        } else {
+            child = self.subdirectory(destination)?;
+            &child
+        };
+        let staging = tempfile::Builder::new()
+            .prefix(".airdrop-copy-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(target.descriptor_path())?;
+        for entry in entries {
+            let source = selected
+                .iter()
+                .find(|&&path| {
+                    entry.name == path
+                        || entry
+                            .name
+                            .strip_prefix(path)
+                            .is_some_and(|suffix| suffix.starts_with('/'))
+                })
+                .ok_or_else(|| io::Error::other("copy entry does not belong to the selection"))?;
+            let basename = source
+                .rsplit('/')
+                .next()
+                .expect("selected path is nonempty");
+            let relative = format!("{basename}{}", &entry.name[source.len()..]);
+            let file_path = staging.path().join(relative);
+            let mut builder = DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            if let Some(mut file) = entry.file {
+                builder.create(file_path.parent().expect("file has a staging parent"))?;
+                let mut output = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(file_path)?;
+                io::copy(&mut file, &mut output)?;
+                output.sync_all()?;
+            } else {
+                builder.create(file_path)?;
+            }
+        }
+        let staged_name = staging
+            .path()
+            .file_name()
+            .expect("temporary directory name");
+        for count in 0..=u32::MAX {
+            let candidate = numbered_name(name, count);
+            match fs::renameat_with(
+                &target.directory,
+                staged_name,
+                &target.directory,
+                candidate.as_str(),
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => {
+                    let _ = staging.keep();
+                    return Ok(CopyResult {
+                        path: shared_path(destination, &candidate),
+                        name: candidate,
+                    });
+                }
                 Err(rustix::io::Errno::EXIST) => continue,
                 Err(error) => return Err(error.into()),
             }

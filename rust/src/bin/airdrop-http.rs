@@ -61,6 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/explorer/{name}/{directory}", put(upload))
             .route("/internal/download", post(download))
             .route("/internal/move", post(move_files))
+            .route("/internal/copy", post(copy_files))
             .route("/internal/folders", get(folders).post(folders))
             .route("/internal/folders/{directory}", get(folders).post(folders))
             .with_state(state),
@@ -278,6 +279,60 @@ async fn move_files(
         }
         Ok(Err(error)) if matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::NOTDIR.raw_os_error() || code == rustix::io::Errno::LOOP.raw_os_error()) => {
             problem(StatusCode::BAD_REQUEST, "Invalid shared path")
+        }
+        _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CopyRequest {
+    directory: String,
+    paths: Vec<String>,
+    name: String,
+}
+
+async fn copy_files(
+    State(state): State<Arc<Server>>,
+    headers: HeaderMap,
+    uri: Uri,
+    request: Result<Json<CopyRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
+    }
+    let Ok(Json(request)) = request else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid copy selection");
+    };
+    let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent file operations",
+        );
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        state
+            .workspace
+            .copy_files(&request.directory, &request.paths, &request.name)
+    })
+    .await
+    {
+        Ok(Ok(result)) => (StatusCode::CREATED, Json(result)).into_response(),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            problem(StatusCode::NOT_FOUND, "Shared file or folder not found")
+        }
+        Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => problem(
+            StatusCode::CONFLICT,
+            "Selected items have conflicting names",
+        ),
+        Ok(Err(error))
+            if error.kind() == io::ErrorKind::InvalidInput
+                || matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::NOTDIR.raw_os_error() || code == rustix::io::Errno::LOOP.raw_os_error()) =>
+        {
+            problem(StatusCode::BAD_REQUEST, "Invalid shared path or name")
+        }
+        Ok(Err(error)) if error.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error()) => {
+            problem(StatusCode::INSUFFICIENT_STORAGE, "File operation failed")
         }
         _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
     }

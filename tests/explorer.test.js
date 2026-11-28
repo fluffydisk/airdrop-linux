@@ -138,7 +138,7 @@ test('sending an existing file back to its own folder does not create a duplicat
  const results=await require('../lib/transfer').sendFiles(root,[path.join(root,'same.txt')]);assert.equal(results[0].unchanged,true);assert.deepEqual(await fs.readdir(root),['same.txt']);
 });
 
-test('Rust-backed explorer uses the gateway for folders, uploads, archive downloads and moves', {
+test('Rust-backed explorer uses the gateway for folders, uploads, archive downloads, moves and copies', {
   skip: !process.env.AIRDROP_TEST_RUST_HTTP,
   timeout: 10000
 }, async t => {
@@ -259,4 +259,24 @@ test('Rust-backed explorer uses the gateway for folders, uploads, archive downlo
   assert.equal((await move('Belgeler/outside', [document])).status, 400);
   assert.equal((await move('Belgeler/İç (1)', ['Belgeler/İç'])).status, 400);
 
+  const copy = (directory, paths, name) => fetch(base + '/copy', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ directory, paths, name })
+  });
+  const copies = await Promise.all([copy('', ['Belgeler/İç', document], 'Kopya'), copy('', ['Belgeler/İç', document], 'Kopya')]);
+  const names = [];
+  for (const copyResponse of copies) {
+    assert.equal(copyResponse.status, 201);
+    const result = await copyResponse.json();
+    assert.equal(result.path, result.name);
+    names.push(result.name);
+    assert.equal(await fs.readFile(path.join(root, result.name, 'İç', 'ü.txt'), 'utf8'), 'new');
+  }
+  assert.deepEqual(names.sort(), ['Kopya', 'Kopya (1)']);
+  const failedCopy = await copy('', [document, 'Belgeler/İç (1)/ü.txt'], 'Hatalı');
+  assert.equal(failedCopy.status, 409);
+  assert.deepEqual(await failedCopy.json(), { error: 'Selected items have conflicting names' });
+  const rootFiles = await fs.readdir(root);
+  assert.ok(!rootFiles.includes('Hatalı') && !rootFiles.some(name => name.startsWith('.airdrop-copy-')));
+  assert.equal((await copy('', ['Belgeler/outside'], 'Bağlantı')).status, 400);
 });

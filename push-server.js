@@ -210,6 +210,10 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     move: rustUploadPort && ((req, res, directory, paths) =>
       forwardRust(req, res, watchDir, Number(rustUploadPort), '/internal/move', {
         payload: Buffer.from(JSON.stringify({ directory, paths }))
+      })),
+    copy: rustUploadPort && ((req, res, directory, paths, name) =>
+      forwardRust(req, res, watchDir, Number(rustUploadPort), '/internal/copy', {
+        payload: Buffer.from(JSON.stringify({ directory, paths, name }))
       }))
   }));
   app.get('/version', (req, res) => res.json({ version: require('./package.json').version }));
