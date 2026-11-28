@@ -31,13 +31,13 @@ target/debug/airdrop-http "$(mktemp -d)"
 printf 'Merhaba\n' | curl --fail-with-body -X PUT --data-binary @- http://127.0.0.1:6002/files/not.txt
 ```
 
-Başarılı yükleme HTTP 201 ve `{"name":"not.txt","size":8}` döndürür. Servis yalnızca `127.0.0.1` üzerinde dinler ve doğrudan bu adresi kullanmanı bekler. Kurulu uygulamanın HTTP geçidi henüz bu servise yönlenmiyor.
+Başarılı yükleme HTTP 201 ve `{"name":"not.txt","size":8}` döndürür. Servis yalnızca `127.0.0.1` üzerinde dinler ve doğrudan bu adresi kullanmanı bekler. Kaynak koddan çalıştırılan mevcut HTTP geçidinde bu servisi denemek için Rust servisini geçidin kullandığı aynı paylaşım diziniyle başlat. Ardından mevcut Node servisini normal yapılandırmasıyla ve `AIRDROP_RUST_UPLOAD_PORT=6002` ortam değişkeniyle çalıştır. Geçidin `PUT /push/files/{name}` isteği Rust'a gider. Rust, geçidin gönderdiği dizin kimliği kendi açık diziniyle eşleşmezse yüklemeyi 503 ile reddeder. Dosya gezgininin `/push/explorer/file` ucu ve kurulu paketlerin varsayılan çalışma şekli bu aşamadan ayrı.
 
 ## Geçiş sırası
 
 | Bileşen | Rust'ta teslimat ve doğrulama |
 | --- | --- |
-| Yerel depolama ve servis | Yükleme ucu bağımsız Rust servisinde çalışıyor. Mevcut HTTP geçidine bağlarken API yanıtlarını ve disk yerleşimini karşılaştır. Ardından clipboard, arşiv, misafir paylaşımı, bildirim ve bağlantı yönetimini taşı. |
+| Yerel depolama ve servis | Yükleme ucu bağımsız Rust servisinde ve mevcut HTTP geçidinin isteğe bağlı yönlendirmesinde çalışıyor. Dosya gezgini uçlarını taşırken API yanıtlarını ve disk yerleşimini karşılaştır. Ardından clipboard, arşiv, misafir paylaşımı, bildirim ve bağlantı yönetimini taşı. |
 | Cihazlar arası aktarım | Eşleştirme, açık kullanıcı onayı, şifreleme, iptal, aktarım geçmişi ve kesintiden sonra devam etme davranışını koru. Mevcut Rust Quick Share çekirdeğiyle paketlenmiş Linux uygulamasını S24+ üzerinde iki yönde doğrula. |
 | Apple AirDrop | Ayrı bir Rust aktarım sağlayıcısı olarak geliştir. Mevcut AirDrop test aracıyla önce AWDL keşfini ve iPad Air 5 uyumunu ölç. Desteklenen donanımda kullanıcı onayıyla çift yönlü aktarımı doğrula. |
 | Masaüstü ve web | Masaüstünde Rust uygulaması, tarayıcıda Rust/Wasm istemcisi oluştur. Dosya seçimi, yerel paylaşım, clipboard, bağlantı ve güncelleme akışlarını mevcut giriş noktalarıyla karşılaştır. Tarayıcıya özgü bağlantı kodu derleme sırasında üretilebilir. |

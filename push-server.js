@@ -4,6 +4,7 @@ require('dotenv').config({ path: process.env.AIRDROP_ENV_FILE || getPaths().env 
 const express = require('express');
 const webpush = require('web-push');
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const archiver = require('archiver');
 const { validName, rootDirectory, publishStream, openSharedFile } = require('./lib/files');
@@ -25,9 +26,38 @@ function validSubscription(sub) {
   } catch { return false; }
 }
 
+async function forwardRustUpload(req, res, root, name, port) {
+  const directory = await fs.promises.lstat(root, { bigint: true });
+  if (!directory.isDirectory()) throw Object.assign(new Error('Invalid share directory'), { status: 400 });
+  if (req.destroyed || res.destroyed) return;
+
+  const headers = { 'x-airdrop-workspace': `${directory.dev}:${directory.ino}` };
+  if (req.headers['content-length'] !== undefined) headers['content-length'] = req.headers['content-length'];
+  const upstream = http.request({
+    hostname: '127.0.0.1', port, method: 'PUT',
+    path: '/internal/files/' + encodeURIComponent(name), headers
+  }, incoming => {
+    res.status(incoming.statusCode);
+    if (incoming.headers['content-type']) res.set('Content-Type', incoming.headers['content-type']);
+    incoming.on('error', error => res.destroy(error));
+    incoming.pipe(res);
+  });
+  upstream.on('error', error => {
+    if (res.destroyed) return;
+    if (res.headersSent) res.destroy(error);
+    else res.status(503).json({ error: 'Rust upload service is unavailable' });
+  });
+  req.once('aborted', () => upstream.destroy());
+  res.once('close', () => upstream.destroy());
+  req.pipe(upstream);
+}
+
 function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
   stateDir = process.env.AIRDROP_STATE_DIR || getPaths().pushState, sendNotification = (sub, data) => webpush.sendNotification(sub, data),
-  watch = true, stableMs = 1600, logger = console, maintenanceRoot = process.env.AIRDROP_HOME || path.dirname(watchDir) } = {}) {
+  rustUploadPort = process.env.AIRDROP_RUST_UPLOAD_PORT, watch = true, stableMs = 1600, logger = console, maintenanceRoot = process.env.AIRDROP_HOME || path.dirname(watchDir) } = {}) {
+  if (rustUploadPort && (!/^\d{1,5}$/.test(rustUploadPort) || Number(rustUploadPort) < 1 || Number(rustUploadPort) > 65535)) {
+    throw new Error('AIRDROP_RUST_UPLOAD_PORT must be a valid local TCP port');
+  }
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const subsFile = path.join(stateDir, 'subscriptions.json');
   const seenFile = path.join(stateDir, 'seen-files.json');
@@ -140,7 +170,12 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     res.status(201).json({ ok: true });
   });
   app.put('/files/:name', async (req, res, next) => {
-    try { res.status(201).json(await publishStream(watchDir, req.params.name, req)); }
+    try {
+      const name = req.params.name;
+      if (!validName(name)) return res.status(400).json({ error: 'Invalid file name' });
+      if (rustUploadPort) return await forwardRustUpload(req, res, watchDir, name, Number(rustUploadPort));
+      res.status(201).json(await publishStream(watchDir, name, req));
+    }
     catch (error) { next(error); }
   });
   app.post('/archive', express.json({ limit: '64kb' }), express.urlencoded({ extended: false, limit: '64kb' }), async (req, res, next) => {

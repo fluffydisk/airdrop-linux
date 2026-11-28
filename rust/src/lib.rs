@@ -2,7 +2,7 @@
 use std::fs::{File, Permissions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{self, AtFlags, Mode, OFlags};
@@ -28,6 +28,11 @@ impl Workspace {
         Ok(Self {
             directory: directory.into(),
         })
+    }
+
+    pub fn directory_identity(&self) -> io::Result<String> {
+        let metadata = self.directory.metadata()?;
+        Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
     }
 
     pub fn open_file(&self, name: &str) -> io::Result<File> {

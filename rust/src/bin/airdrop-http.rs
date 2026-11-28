@@ -6,7 +6,7 @@ use std::sync::Arc;
 use airdrop_workspace::Workspace;
 use axum::body::Body;
 use axum::extract::{Path, State, rejection::PathRejection};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::put;
 use axum::{Json, Router};
@@ -19,6 +19,7 @@ use tokio_util::io::{StreamReader, SyncIoBridge};
 struct Server {
     workspace: Workspace,
     authority: String,
+    directory_identity: String,
     origin: String,
     uploads: Arc<Semaphore>,
 }
@@ -43,6 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
     let state = Arc::new(Server {
+        directory_identity: workspace.directory_identity()?,
         workspace,
         origin: format!("http://{authority}"),
         authority,
@@ -53,6 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         Router::new()
             .route("/files/{name}", put(upload))
+            .route("/internal/files/{name}", put(upload))
             .with_state(state),
     )
     .await?;
@@ -63,6 +66,7 @@ async fn upload(
     State(state): State<Arc<Server>>,
     path: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
+    uri: Uri,
     body: Body,
 ) -> Response {
     // Accept only the actual loopback authority to prevent DNS rebinding.
@@ -75,6 +79,13 @@ async fn upload(
             .any(|origin| origin != state.origin.as_str())
     {
         return problem(StatusCode::FORBIDDEN, "Origin not allowed");
+    }
+    if uri.path().starts_with("/internal/")
+        && headers
+            .get("x-airdrop-workspace")
+            .is_none_or(|directory| directory != state.directory_identity.as_str())
+    {
+        return problem(StatusCode::SERVICE_UNAVAILABLE, "File workspace differs");
     }
     let Ok(Path(name)) = path else {
         return problem(StatusCode::BAD_REQUEST, "Invalid file name");
