@@ -5,6 +5,7 @@ const express = require('express');
 const webpush = require('web-push');
 const fs = require('node:fs');
 const http = require('node:http');
+const { spawn } = require('node:child_process');
 const path = require('node:path');
 const archiver = require('archiver');
 const { validName, rootDirectory, publishStream, openSharedFile } = require('./lib/files');
@@ -312,18 +313,79 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
   return { app, scan, notifyAll, subscribe, close: () => clearInterval(timer),
     getSubscriptions: () => [...subscriptions], idle: () => queue };
 }
-if (require.main === module) {
+function startRustHttp(binary, directory) {
+  const child = spawn(binary, [directory, '0', '--managed'], { stdio: ['pipe', 'pipe', 'inherit'], detached: true });
+  child.stdin.on('error', () => {});
+  return new Promise((resolve, reject) => {
+    let output = '', ready = false;
+    const fail = error => {
+      clearTimeout(deadline);
+      if (!ready) { child.stdin.destroy(); child.kill(); reject(error); }
+    };
+    const deadline = setTimeout(() => fail(Error('Rust file service did not become ready')), 5000);
+    child.once('error', fail);
+    child.once('exit', code => fail(Error('Rust file service exited during startup (' + code + ')')));
+    child.stdout.on('data', chunk => {
+      if (ready) return;
+      output += chunk.toString('utf8');
+      if (output.length > 256) return fail(Error('Invalid Rust file service startup response'));
+      if (!output.includes('\n')) return;
+      const match = /^Listening on http:\/\/127\.0\.0\.1:(\d{1,5})\r?\n$/.exec(output);
+      if (!match || !Number(match[1]) || Number(match[1]) > 65535) return fail(Error('Invalid Rust file service startup response'));
+      ready = true;
+      clearTimeout(deadline);
+      resolve({ child, port: match[1] });
+    });
+  });
+}
+
+async function main() {
   if (!process.env.VAPID_PUBLIC_KEY || !process.env.VAPID_PRIVATE_KEY) {
-    console.error('VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are required. See .env.example.');
-    process.exit(1);
+    throw Error('VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are required. See .env.example.');
   }
   webpush.setVapidDetails(process.env.VAPID_CONTACT_EMAIL || 'mailto:example@example.com', process.env.VAPID_PUBLIC_KEY, process.env.VAPID_PRIVATE_KEY);
-  const service = createServer();
-  const { createGateway } = require('./lib/gateway');
-  const gateway = createGateway({ api: service.app, uiDir: process.env.AIRDROP_UI_DIR || getPaths().ui });
-  const server = gateway.listen(process.env.PORT || 6001, '127.0.0.1', () => console.log('Airdrop API listening on localhost'));
-  function shutdown() { service.close(); server.close(); }
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
+  const binary = process.env.AIRDROP_RUST_HTTP_BIN;
+  if (binary && process.env.AIRDROP_RUST_UPLOAD_PORT) {
+    throw Error('Choose either the managed Rust binary or an external Rust port.');
+  }
+  const watchDir = process.env.WATCH_DIR || getPaths().files;
+  let rust, service;
+  try {
+    if (binary) {
+      await fs.promises.mkdir(watchDir, { recursive: true });
+      rust = await startRustHttp(binary, watchDir);
+    }
+    service = createServer({ watchDir, rustUploadPort: rust?.port });
+    const { createGateway } = require('./lib/gateway');
+    const gateway = createGateway({ api: service.app, uiDir: process.env.AIRDROP_UI_DIR || getPaths().ui });
+    const server = gateway.listen(process.env.PORT || 6001, '127.0.0.1', () => console.log('Airdrop API listening on localhost'));
+    let stopping = false;
+    function shutdown() {
+      if (stopping) return;
+      stopping = true;
+      service.close();
+      server.close(() => rust?.child.stdin.end());
+    }
+    server.once('error', error => {
+      console.error(error.message);
+      process.exitCode = 1;
+      shutdown();
+    });
+    rust?.child.once('exit', () => {
+      if (!stopping) {
+        console.error('Rust file service stopped unexpectedly');
+        process.exitCode = 1;
+        shutdown();
+      }
+    });
+    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
+  } catch (error) {
+    service?.close();
+    rust?.child.stdin.end();
+    throw error;
+  }
 }
+
+if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
 module.exports = { createServer, validSubscription };

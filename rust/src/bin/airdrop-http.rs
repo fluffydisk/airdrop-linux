@@ -29,7 +29,7 @@ struct Server {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "Usage: airdrop-http DIRECTORY [PORT]";
+    let usage = "Usage: airdrop-http DIRECTORY [PORT] [--managed]";
     let directory = args.next().ok_or(usage)?;
     if directory == "--help" && args.len() == 0 {
         println!("{usage}");
@@ -38,6 +38,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = match args.next() {
         Some(value) => value.to_str().ok_or(usage)?.parse()?,
         None => 6002,
+    };
+    let managed = match args.next() {
+        Some(flag) if flag == "--managed" => true,
+        None => false,
+        _ => return Err(usage.into()),
     };
     if args.len() != 0 {
         return Err(usage.into());
@@ -53,6 +58,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         file_operations: Arc::new(Semaphore::new(8)),
         trash_lock: std::sync::Mutex::new(()),
     });
+    let shutdown = if managed {
+        let (closed, shutdown) = tokio::sync::oneshot::channel();
+        // The parent owns this pipe. EOF also arrives if it crashes or is killed.
+        std::thread::Builder::new()
+            .name("parent-lifetime".into())
+            .spawn(move || {
+                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                let _ = closed.send(());
+            })?;
+        Some(shutdown)
+    } else {
+        None
+    };
     println!("Listening on {}", state.origin);
     axum::serve(
         listener,
@@ -75,6 +93,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/folders/{directory}", get(folders).post(folders))
             .with_state(state),
     )
+    .with_graceful_shutdown(async move {
+        match shutdown {
+            Some(closed) => {
+                let _ = closed.await;
+            }
+            None => std::future::pending().await,
+        }
+    })
     .await?;
     Ok(())
 }

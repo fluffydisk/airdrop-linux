@@ -33,6 +33,12 @@ printf 'Merhaba\n' | curl --fail-with-body -X PUT --data-binary @- http://127.0.
 
 Başarılı yükleme HTTP 201 ve `{"name":"not.txt","size":8}` döndürür. Servis yalnızca `127.0.0.1` üzerinde dinler ve doğrudan bu adresi kullanmanı bekler. Kaynak koddan çalıştırılan mevcut HTTP geçidinde bu servisi denemek için Rust servisini geçidin kullandığı aynı paylaşım diziniyle başlat. Ardından mevcut Node servisini normal yapılandırmasıyla ve `AIRDROP_RUST_UPLOAD_PORT=6002` ortam değişkeniyle çalıştır. Geçidin `PUT /push/files/{name}` ve dosya gezgininin `PUT /push/explorer/file` istekleri Rust'a gider. Rust, geçidin gönderdiği dizin kimliği kendi açık diziniyle eşleşmezse yüklemeyi 503 ile reddeder. Aynı ayar, dosya gezgininin listeleme, klasör oluşturma, indirme, kopyalama, dosya taşıma ve çöp kutusu işlemlerini de Rust servisine bağlar. Klasör ve çoklu seçim indirmeleri ile eski arşiv ucu Rust servisi tarafından ZIP olarak akışa verilir. Dosya seçiminin indirme öncesi doğrulamasını da Rust yapar. Çöp kutusu, mevcut kayıt biçimini kullanır. Tarayıcının ortak pano HTTP ucu da bu ayarla Rust'a gider ve masaüstünün kullandığı aynı gizli dosyada 1 MiB'a kadar metin saklar. Geçit, dosya adlarının mevcut yerel sıralamasını korur. Bu geçiş kaynak koddan çalıştırılırken etkinleştirilen bir seçenektir.
 
+## Tek komutla kaynak sunucusunu çalıştırma
+
+Normal sunucu yapılandırmasıyla proje kökünde `bash scripts/start-rust-server.sh` çalıştır. Bu komut Rust ikilisini derler, Rust servisini sunucunun paylaşım diziniyle boş bir yerel portta başlatır ve mevcut HTTP geçidini ona bağlar. Sunucunun VAPID yapılandırması mevcut kaynak başlatıcısındaki gibi gereklidir. Sunucuyu durdurunca Rust servisi de kapanır.
+
+Önceden derlenmiş bir ikili kullanmak için `AIRDROP_RUST_HTTP_BIN` ile yolunu verip `npm start` çalıştırabilirsin. Ayrı başlatılan bir Rust servisine bağlanmak için `AIRDROP_RUST_UPLOAD_PORT` mevcut seçenektir. Bu iki seçenek aynı başlatmada birlikte kullanılmaz.
+
 ## Geçiş sırası
 
 | Bileşen | Rust'ta teslimat ve doğrulama |
