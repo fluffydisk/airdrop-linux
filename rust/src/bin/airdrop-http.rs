@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use airdrop_workspace::{Workspace, archive, shared_path, trash};
+use airdrop_workspace::{Workspace, archive, clipboard, shared_path, trash};
 use axum::body::Body;
 use axum::extract::{Path, State, rejection::PathRejection};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
@@ -65,6 +65,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/move", post(move_files))
             .route("/internal/copy", post(copy_files))
             .route("/internal/trash", post(trash_operation))
+            .route(
+                "/internal/clipboard",
+                get(clipboard_text)
+                    .put(clipboard_text)
+                    .delete(clipboard_text),
+            )
             .route("/internal/folders", get(folders).post(folders))
             .route("/internal/folders/{directory}", get(folders).post(folders))
             .with_state(state),
@@ -401,6 +407,92 @@ async fn trash_operation(
             problem(StatusCode::BAD_REQUEST, "Invalid trash path")
         }
         _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
+    }
+}
+
+async fn clipboard_text(
+    State(state): State<Arc<Server>>,
+    headers: HeaderMap,
+    uri: Uri,
+    method: Method,
+    body: Body,
+) -> Response {
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
+    }
+    let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent file operations",
+        );
+    };
+    let bytes = if method == Method::PUT {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            axum::body::to_bytes(body, clipboard::MAX_TEXT_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => {
+                use std::error::Error as _;
+                if error
+                    .source()
+                    .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
+                {
+                    return problem(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Clipboard text must be at most 1 MiB.",
+                    );
+                }
+                return problem(StatusCode::BAD_REQUEST, "Incomplete clipboard upload");
+            }
+            Err(_) => return problem(StatusCode::REQUEST_TIMEOUT, "Clipboard upload timed out"),
+        }
+    } else {
+        axum::body::Bytes::new()
+    };
+    match tokio::task::spawn_blocking(move || -> io::Result<Response> {
+        let _permit = permit;
+        let workspace = &state.workspace;
+        if method == Method::PUT {
+            workspace.replace_clipboard(&bytes)?;
+            return Ok(StatusCode::CREATED.into_response());
+        }
+        if method == Method::DELETE {
+            workspace.delete_clipboard()?;
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        Ok((
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            workspace.read_clipboard()?,
+        )
+            .into_response())
+    })
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            problem(StatusCode::NOT_FOUND, "Clipboard is empty")
+        }
+        Ok(Err(error)) if error.kind() == io::ErrorKind::FileTooLarge => problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Clipboard text must be at most 1 MiB.",
+        ),
+        Ok(Err(error))
+            if error.kind() == io::ErrorKind::InvalidInput
+                || error.kind() == io::ErrorKind::IsADirectory
+                || error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) =>
+        {
+            problem(StatusCode::BAD_REQUEST, "Invalid clipboard text or file")
+        }
+        _ => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Clipboard operation failed",
+        ),
     }
 }
 

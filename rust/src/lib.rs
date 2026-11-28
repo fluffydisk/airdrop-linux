@@ -1,5 +1,6 @@
 //! File storage shared by the Rust application entry points.
 pub mod archive;
+pub mod clipboard;
 pub mod trash;
 use std::collections::HashSet;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
@@ -304,6 +305,10 @@ impl Workspace {
 
     pub fn open_file(&self, name: &str) -> io::Result<File> {
         validate_name(name)?;
+        self.open_regular_file(name)
+    }
+
+    fn open_regular_file(&self, name: &str) -> io::Result<File> {
         let file: File = fs::openat(
             &self.directory,
             name,

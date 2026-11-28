@@ -16,3 +16,4 @@ tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "
 tokio-util = { version = "0.7", features = ["io-util"] }
 zip = { version = "8", default-features = false }
 uuid = { version = "1", features = ["v4"] }
+http-body-util = "0.1"

@@ -138,7 +138,7 @@ test('sending an existing file back to its own folder does not create a duplicat
  const results=await require('../lib/transfer').sendFiles(root,[path.join(root,'same.txt')]);assert.equal(results[0].unchanged,true);assert.deepEqual(await fs.readdir(root),['same.txt']);
 });
 
-test('Rust-backed explorer uses the gateway for folders, uploads, downloads, moves, copies and trash', {
+test('Rust-backed explorer uses the gateway for folders, uploads, downloads, moves, copies, trash and clipboard', {
   skip: !process.env.AIRDROP_TEST_RUST_HTTP,
   timeout: 10000
 }, async t => {
@@ -310,4 +310,28 @@ test('Rust-backed explorer uses the gateway for folders, uploads, downloads, mov
   assert.equal(await fs.readFile(path.join(temp, 'external.txt'), 'utf8'), 'keep');
   assert.deepEqual((await trashList()).entries, []);
   assert.equal((await trashRequest('/delete', { ids: ['../Belgeler'] })).status, 400);
+  const clipboard = 'http://127.0.0.1:' + gateway.address().port + '/.clipboard.txt';
+  const { readSharedClipboard, writeSharedClipboard } = require('../desktop/clipboard');
+  const put = (body, headers) => fetch(clipboard, { method: 'PUT', body, headers });
+  assert.equal((await fetch(clipboard)).status, 404);
+  await writeSharedClipboard(root, 'Masaüstü → tarayıcı');
+  const copied = await fetch(clipboard + '?t=1');
+  assert.equal(copied.headers.get('cache-control'), 'no-store');
+  assert.equal(await copied.text(), 'Masaüstü → tarayıcı');
+  const head = await fetch(clipboard, { method: 'HEAD' });
+  assert.equal(Number(head.headers.get('content-length')), Buffer.byteLength('Masaüstü → tarayıcı'));
+  assert.equal(await head.text(), '');
+  assert.equal((await put('Tarayıcı → masaüstü')).status, 201);
+  assert.equal(await readSharedClipboard(root), 'Tarayıcı → masaüstü');
+  assert.equal((await put('x'.repeat(1024 * 1024 + 1))).status, 413);
+  assert.equal((await put(Buffer.from([255]))).status, 400);
+  assert.equal((await put('foreign', { Origin: 'https://unrelated.invalid' })).status, 403);
+  assert.equal(await readSharedClipboard(root), 'Tarayıcı → masaüstü');
+  assert.equal((await fetch(clipboard, { method: 'DELETE' })).status, 204);
+  assert.equal(await readSharedClipboard(root), null);
+  await fs.symlink(path.join(temp, 'external.txt'), path.join(root, '.clipboard.txt'));
+  assert.equal((await fetch(clipboard)).status, 400);
+  assert.equal((await put('new clipboard')).status, 201);
+  assert.equal(await fs.readFile(path.join(temp, 'external.txt'), 'utf8'), 'keep');
+  assert.equal(await readSharedClipboard(root), 'new clipboard');
 });

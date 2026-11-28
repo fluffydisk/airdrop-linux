@@ -62,7 +62,9 @@ async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEn
       return;
     }
     res.status(incoming.statusCode);
-    if (incoming.headers['content-type']) res.set('Content-Type', incoming.headers['content-type']);
+    for (const header of ['content-type', 'content-length', 'cache-control']) {
+      if (incoming.headers[header] !== undefined) res.set(header, incoming.headers[header]);
+    }
     incoming.pipe(res);
   });
   upstream.on('error', error => {
@@ -96,6 +98,19 @@ function forwardRustFolders(req, res, root, port, directory, name) {
 function forwardRustDownload(req, res, root, port, paths) {
   const payload = Buffer.from(JSON.stringify({ paths }));
   return forwardRust(req, res, root, port, '/internal/download', { payload, download: true, method: 'POST' });
+}
+
+function checkOrigin(req, res, next) {
+  if (req.headers.origin) {
+    try {
+      if (new URL(req.headers.origin).host !== req.headers.host) {
+        return res.status(403).json({ error: 'Origin not allowed' });
+      }
+    } catch {
+      return res.status(403).json({ error: 'Invalid origin' });
+    }
+  }
+  next();
 }
 
 function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
@@ -184,15 +199,13 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
   const app = express();
   app.disable('x-powered-by');
   app.locals.maintenanceRoot = maintenanceRoot;
-  // All browser callers use the same Tailscale origin. Reject cross-origin writes.
-  app.use((req, res, next) => {
-    if (req.headers.origin) {
-      try {
-        if (new URL(req.headers.origin).host !== req.headers.host) return res.status(403).json({ error: 'Origin not allowed' });
-      } catch { return res.status(403).json({ error: 'Invalid origin' }); }
-    }
-    next();
-  });
+  if (rustUploadPort) {
+    app.locals.rustClipboard = (req, res, next) => checkOrigin(req, res, () => {
+      forwardRust(req, res, watchDir, Number(rustUploadPort), '/internal/clipboard').catch(next);
+    });
+  }
+  // Browser callers go through the same origin.
+  app.use(checkOrigin);
   app.use(async (req, res, next) => {
     if (['GET', 'HEAD'].includes(req.method)) return next();
     try {
