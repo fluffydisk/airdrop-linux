@@ -161,8 +161,12 @@ async fn upload(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DownloadRequest {
     paths: Vec<String>,
+    #[serde(default)]
+    validate_only: bool,
+    archive_name: Option<String>,
 }
 
 async fn download(
@@ -183,23 +187,57 @@ async fn download(
             "Too many concurrent file operations",
         );
     };
-    let result =
-        tokio::task::spawn_blocking(move || archive::collect(&state.workspace, &request.paths))
-            .await;
+    let DownloadRequest {
+        paths,
+        validate_only,
+        archive_name,
+    } = request;
+    if archive_name
+        .as_ref()
+        .is_some_and(|name| !valid_archive_name(name))
+    {
+        return problem(StatusCode::BAD_REQUEST, "Invalid archive name");
+    }
+    let root_files_only = archive_name.is_some();
+    let result = tokio::task::spawn_blocking(move || {
+        if !root_files_only {
+            return archive::collect(&state.workspace, &paths);
+        }
+        let mut seen = std::collections::HashSet::new();
+        if paths.is_empty() || paths.len() > 1000 || !paths.iter().all(|name| seen.insert(name)) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        paths
+            .into_iter()
+            .map(|name| {
+                let file = state.workspace.open_file(&name)?;
+                Ok(archive::ArchiveEntry {
+                    name,
+                    file: Some(file),
+                })
+            })
+            .collect()
+    })
+    .await;
     let mut entries = match result {
         Ok(Ok(entries)) => entries,
         Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
             return problem(StatusCode::NOT_FOUND, "Shared file not found");
         }
         Ok(Err(error))
-            if error.kind() == io::ErrorKind::InvalidInput
-                || matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::NOTDIR.raw_os_error() || code == rustix::io::Errno::LOOP.raw_os_error()) =>
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory
+            ) || matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::NOTDIR.raw_os_error() || code == rustix::io::Errno::LOOP.raw_os_error()) =>
         {
             return problem(StatusCode::BAD_REQUEST, "Invalid shared path");
         }
         _ => return problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
     };
-    if entries.len() == 1 && entries[0].file.is_some() {
+    if validate_only {
+        return Json(json!({ "ok": true })).into_response();
+    }
+    if !root_files_only && entries.len() == 1 && entries[0].file.is_some() {
         let entry = entries.pop().expect("one entry");
         let file = tokio::fs::File::from_std(entry.file.expect("regular file"));
         let name = entry.name.rsplit('/').next().expect("file name");
@@ -235,13 +273,30 @@ async fn download(
         [
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=airdrop-{timestamp}.zip"),
+                match archive_name {
+                    Some(name) => format!("attachment; filename=\"{name}\""),
+                    None => format!("attachment; filename=airdrop-{timestamp}.zip"),
+                },
             ),
             (header::CONTENT_TYPE, "application/zip".into()),
         ],
         Body::from_stream(stream),
     )
         .into_response()
+}
+
+fn valid_archive_name(name: &str) -> bool {
+    name.strip_prefix("airdrop-")
+        .and_then(|name| name.strip_suffix(".zip"))
+        .and_then(|name| name.split_once('-'))
+        .is_some_and(|(date, time)| {
+            date.len() == 8
+                && time.len() == 6
+                && date
+                    .bytes()
+                    .chain(time.bytes())
+                    .all(|byte| byte.is_ascii_digit())
+        })
 }
 
 #[derive(serde::Deserialize)]

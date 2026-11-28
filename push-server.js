@@ -26,7 +26,7 @@ function validSubscription(sub) {
   } catch { return false; }
 }
 
-async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, download = false, method = req.method } = {}) {
+async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, download = false, method = req.method, onValidated } = {}) {
   const directory = await fs.promises.lstat(root, { bigint: true });
   if (!directory.isDirectory()) throw Object.assign(new Error('Invalid share directory'), { status: 400 });
   if (req.aborted || res.destroyed) return;
@@ -43,6 +43,11 @@ async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEn
       path: upstreamPath, headers
   }, incoming => {
     incoming.on('error', error => res.destroy(error));
+    if (onValidated && incoming.statusCode === 200) {
+      incoming.on('end', () => { if (!res.destroyed) onValidated(); });
+      incoming.resume();
+      return;
+    }
     if (download && incoming.headers['content-disposition']) {
       res.set('Content-Disposition', incoming.headers['content-disposition']);
     }
@@ -95,9 +100,9 @@ function forwardRustFolders(req, res, root, port, directory, name) {
   return forwardRust(req, res, root, port, route, { payload });
 }
 
-function forwardRustDownload(req, res, root, port, paths) {
-  const payload = Buffer.from(JSON.stringify({ paths }));
-  return forwardRust(req, res, root, port, '/internal/download', { payload, download: true, method: 'POST' });
+function forwardRustDownload(req, res, root, port, selection, onValidated) {
+  const payload = Buffer.from(JSON.stringify(selection));
+  return forwardRust(req, res, root, port, '/internal/download', { payload, download: true, method: 'POST', onValidated });
 }
 
 function checkOrigin(req, res, next) {
@@ -218,8 +223,8 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
       forwardRustUpload(req, res, watchDir, name, Number(rustUploadPort), directory)),
     folders: rustUploadPort && ((req, res, directory, name) =>
       forwardRustFolders(req, res, watchDir, Number(rustUploadPort), directory, name)),
-    download: rustUploadPort && ((req, res, paths) =>
-      forwardRustDownload(req, res, watchDir, Number(rustUploadPort), paths)),
+    download: rustUploadPort && ((req, res, paths, onValidated) =>
+      forwardRustDownload(req, res, watchDir, Number(rustUploadPort), { paths, validateOnly: !!onValidated }, onValidated)),
     move: rustUploadPort && ((req, res, directory, paths) =>
       forwardRust(req, res, watchDir, Number(rustUploadPort), '/internal/move', {
         payload: Buffer.from(JSON.stringify({ directory, paths }))
@@ -265,6 +270,9 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
       if (!Array.isArray(names) || !names.length || names.length > 1000 || !names.every(validName) || new Set(names).size !== names.length) {
         throw Object.assign(new Error('Select 1–1000 unique, shareable files'), { status: 400 });
       }
+      if (rustUploadPort) return await forwardRustDownload(req, res, watchDir, Number(rustUploadPort), {
+        paths: names, archiveName: archiveName(), validateOnly: req.body.validateOnly === true
+      });
       for (const name of names) handles.push(await openSharedFile(watchDir, name));
       if (req.body.validateOnly === true) return res.json({ ok: true });
       archive = archiver('zip', { store: true });

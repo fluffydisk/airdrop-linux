@@ -334,4 +334,23 @@ test('Rust-backed explorer uses the gateway for folders, uploads, downloads, mov
   assert.equal((await put('new clipboard')).status, 201);
   assert.equal(await fs.readFile(path.join(temp, 'external.txt'), 'utf8'), 'keep');
   assert.equal(await readSharedClipboard(root), 'new clipboard');
+  const archiveEndpoint = 'http://127.0.0.1:' + gateway.address().port + '/push/archive';
+  const zipRequest = options => fetch(archiveEndpoint, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(options)
+  });
+  await fs.writeFile(path.join(root, 'ü,a.txt'), 'arşiv');
+  const checked = await zipRequest({ files: ['ü,a.txt'], validateOnly: true });
+  assert.deepEqual(await checked.json(), { ok: true });
+  const legacyZip = await zipRequest({ files: ['ü,a.txt'] });
+  assert.equal(legacyZip.headers.get('content-type'), 'application/zip');
+  assert.match(legacyZip.headers.get('content-disposition'), /airdrop-\d{8}-\d{6}\.zip/);
+  assert.equal(await (await JSZip.loadAsync(await legacyZip.arrayBuffer())).file('ü,a.txt').async('string'), 'arşiv');
+  const form = await fetch(archiveEndpoint, { method: 'POST', body: new URLSearchParams({ files: JSON.stringify(['ü,a.txt']) }) });
+  assert.equal(await (await JSZip.loadAsync(await form.arrayBuffer())).file('ü,a.txt').async('string'), 'arşiv');
+  assert.equal((await zipRequest({ files: ['ü,a.txt', 'ü,a.txt'] })).status, 400);
+  assert.equal((await zipRequest({ files: ['Belgeler'] })).status, 400);
+  assert.equal((await zipRequest({ files: ['missing.txt'] })).status, 404);
+  const invalidTicket = await post({ paths: ['missing.txt'], validateOnly: true, createTicket: true });
+  assert.equal(invalidTicket.status, 404);
+  assert.deepEqual(await invalidTicket.json(), { error: 'Shared file not found' });
 });
