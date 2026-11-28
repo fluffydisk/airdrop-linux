@@ -138,7 +138,7 @@ test('sending an existing file back to its own folder does not create a duplicat
  const results=await require('../lib/transfer').sendFiles(root,[path.join(root,'same.txt')]);assert.equal(results[0].unchanged,true);assert.deepEqual(await fs.readdir(root),['same.txt']);
 });
 
-test('Rust-backed explorer lists and creates nested folders through the gateway', {
+test('Rust-backed explorer uses the gateway for folders, uploads and single-file downloads', {
   skip: !process.env.AIRDROP_TEST_RUST_HTTP,
   timeout: 10000
 }, async t => {
@@ -202,4 +202,27 @@ test('Rust-backed explorer lists and creates nested folders through the gateway'
     method: 'PUT', body: 'merhaba'
   });
   assert.deepEqual(await response.json(), { name: 'not.txt', size: 7, directory: 'Belgeler/İç' });
+  const document = 'Belgeler/İç/ü.txt';
+  await fs.writeFile(path.join(root, document), Buffer.from([0, 128, 255]));
+  const download = query => fetch(base + '/download?' + new URLSearchParams(query));
+  const direct = await download({ path: document });
+  assert.equal(direct.status, 200);
+  assert.match(direct.headers.get('content-disposition'), /^attachment;/);
+  assert.equal(direct.headers.get('content-type'), 'application/octet-stream');
+  assert.deepEqual(Buffer.from(await direct.arrayBuffer()), Buffer.from([0, 128, 255]));
+  const post = body => fetch(base + '/download', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  assert.deepEqual(Buffer.from(await (await post({ paths: [document] })).arrayBuffer()), Buffer.from([0, 128, 255]));
+  const { ticket } = await (await post({ paths: [document], validateOnly: true, createTicket: true })).json();
+  assert.equal((await download({ ticket })).status, 200);
+  assert.equal((await download({ ticket })).status, 410);
+  const missing = await download({ path: 'Belgeler/İç/missing.txt' });
+  assert.equal(missing.status, 404);
+  assert.deepEqual(await missing.json(), { error: 'Shared file not found' });
+  assert.equal((await download({ path: 'Belgeler/outside' })).status, 400);
+  const archive = await download({ path: 'Belgeler/İç' });
+  assert.equal(archive.headers.get('content-type'), 'application/zip');
+  assert.ok((await JSZip.loadAsync(await archive.arrayBuffer())).file(document));
 });

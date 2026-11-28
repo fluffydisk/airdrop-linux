@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tokio_util::io::{StreamReader, SyncIoBridge};
+use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
 
 struct Server {
     workspace: Workspace,
@@ -59,6 +59,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/files/{name}", put(upload))
             .route("/internal/explorer/{name}", put(upload))
             .route("/internal/explorer/{name}/{directory}", put(upload))
+            .route("/internal/download/{name}", get(download))
+            .route("/internal/download/{name}/{directory}", get(download))
             .route("/internal/folders", get(folders).post(folders))
             .route("/internal/folders/{directory}", get(folders).post(folders))
             .with_state(state),
@@ -143,6 +145,51 @@ async fn upload(
         }
         Ok(Err(error)) if error.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error()) => {
             problem(StatusCode::INSUFFICIENT_STORAGE, "File operation failed")
+        }
+        _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
+    }
+}
+
+async fn download(
+    State(state): State<Arc<Server>>,
+    path: Result<Path<HashMap<String, String>>, PathRejection>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
+    }
+    let Ok(Path(mut parameters)) = path else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid shared path");
+    };
+    let name = parameters.remove("name").unwrap_or_default();
+    let directory = parameters.remove("directory").unwrap_or_default();
+    match tokio::task::spawn_blocking(move || {
+        if directory.is_empty() {
+            state.workspace.open_file(&name)
+        } else {
+            state.workspace.subdirectory(&directory)?.open_file(&name)
+        }
+    })
+    .await
+    {
+        Ok(Ok(file)) => (
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(file))),
+        )
+            .into_response(),
+        // The gateway still prepares archives when a directory is selected.
+        Ok(Err(error)) if error.kind() == io::ErrorKind::IsADirectory => {
+            problem(StatusCode::CONFLICT, "Directory requires an archive")
+        }
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            problem(StatusCode::NOT_FOUND, "Shared file not found")
+        }
+        Ok(Err(error))
+            if error.kind() == io::ErrorKind::InvalidInput
+                || matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::NOTDIR.raw_os_error() || code == rustix::io::Errno::LOOP.raw_os_error()) =>
+        {
+            problem(StatusCode::BAD_REQUEST, "Invalid shared path")
         }
         _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
     }

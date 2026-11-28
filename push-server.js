@@ -26,10 +26,10 @@ function validSubscription(sub) {
   } catch { return false; }
 }
 
-async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries } = {}) {
+async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, downloadName } = {}) {
   const directory = await fs.promises.lstat(root, { bigint: true });
   if (!directory.isDirectory()) throw Object.assign(new Error('Invalid share directory'), { status: 400 });
-  if (req.aborted || res.destroyed) return;
+  if (req.aborted || res.destroyed) return true;
 
   const headers = { 'x-airdrop-workspace': `${directory.dev}:${directory.ino}` };
   if (payload) {
@@ -38,38 +38,51 @@ async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEn
   } else if (req.method === 'PUT' && req.headers['content-length'] !== undefined) {
     headers['content-length'] = req.headers['content-length'];
   }
-  const upstream = http.request({
-    hostname: '127.0.0.1', port, method: req.method, path: upstreamPath, headers
-  }, incoming => {
-    incoming.on('error', error => res.destroy(error));
-    if (sortEntries && incoming.statusCode === 200) {
-      const chunks = [];
-      incoming.on('data', chunk => chunks.push(chunk));
-      incoming.on('end', () => {
-        if (res.destroyed) return;
-        try {
-          const { entries } = JSON.parse(Buffer.concat(chunks));
-          entries.sort(require('./lib/explorer').compareEntries);
-          res.json({ entries });
-        } catch {
-          res.status(503).json({ error: 'Invalid Rust folder listing' });
-        }
-      });
-      return;
-    }
-    res.status(incoming.statusCode);
-    if (incoming.headers['content-type']) res.set('Content-Type', incoming.headers['content-type']);
-    incoming.pipe(res);
+  return new Promise(resolve => {
+    const upstream = http.request({
+      hostname: '127.0.0.1', port, method: downloadName ? 'GET' : req.method,
+        path: upstreamPath, headers
+    }, incoming => {
+      if (downloadName && incoming.statusCode === 409) {
+        // The browser selected a directory, so use the existing ZIP path.
+        incoming.on('error', () => {});
+        incoming.resume();
+        resolve(false);
+        return;
+      }
+      incoming.on('error', error => res.destroy(error));
+      resolve(true);
+      if (downloadName && incoming.statusCode === 200) res.attachment(downloadName);
+      if (sortEntries && incoming.statusCode === 200) {
+        const chunks = [];
+        incoming.on('data', chunk => chunks.push(chunk));
+        incoming.on('end', () => {
+          if (res.destroyed) return;
+          try {
+            const { entries } = JSON.parse(Buffer.concat(chunks));
+            entries.sort(require('./lib/explorer').compareEntries);
+            res.json({ entries });
+          } catch {
+            res.status(503).json({ error: 'Invalid Rust folder listing' });
+          }
+        });
+        return;
+      }
+      res.status(incoming.statusCode);
+      if (incoming.headers['content-type']) res.set('Content-Type', incoming.headers['content-type']);
+      incoming.pipe(res);
+    });
+    upstream.on('error', error => {
+      resolve(true);
+      if (res.destroyed) return;
+      if (res.headersSent) res.destroy(error);
+      else res.status(503).json({ error: 'Rust file service is unavailable' });
+    });
+    req.once('aborted', () => upstream.destroy());
+    res.once('close', () => { upstream.destroy(); resolve(true); });
+    if (req.method === 'PUT') req.pipe(upstream);
+    else upstream.end(payload);
   });
-  upstream.on('error', error => {
-    if (res.destroyed) return;
-    if (res.headersSent) res.destroy(error);
-    else res.status(503).json({ error: 'Rust file service is unavailable' });
-  });
-  req.once('aborted', () => upstream.destroy());
-  res.once('close', () => upstream.destroy());
-  if (req.method === 'PUT') req.pipe(upstream);
-  else upstream.end(payload);
 }
 
 function forwardRustUpload(req, res, root, name, port, relative) {
@@ -87,6 +100,11 @@ function forwardRustFolders(req, res, root, port, directory, name) {
   if (!validName(name)) return res.status(400).json({ error: 'Invalid folder name' });
   const payload = Buffer.from(JSON.stringify({ name }));
   return forwardRust(req, res, root, port, route, { payload });
+}
+
+function forwardRustDownload(req, res, root, port, directory, name) {
+  const suffix = directory ? '/' + encodeURIComponent(directory) : '';
+  return forwardRust(req, res, root, port, '/internal/download/' + encodeURIComponent(name) + suffix, { downloadName: name });
 }
 
 function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
@@ -195,7 +213,9 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     upload: rustUploadPort && ((req, res, directory, name) =>
       forwardRustUpload(req, res, watchDir, name, Number(rustUploadPort), directory)),
     folders: rustUploadPort && ((req, res, directory, name) =>
-      forwardRustFolders(req, res, watchDir, Number(rustUploadPort), directory, name))
+      forwardRustFolders(req, res, watchDir, Number(rustUploadPort), directory, name)),
+    download: rustUploadPort && ((req, res, directory, name) =>
+      forwardRustDownload(req, res, watchDir, Number(rustUploadPort), directory, name))
   }));
   app.get('/version', (req, res) => res.json({ version: require('./package.json').version }));
   app.get('/vapid-public-key', (req, res) => res.send(process.env.VAPID_PUBLIC_KEY || ''));
