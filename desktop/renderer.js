@@ -26,7 +26,7 @@ function icon(id, className) {
 }
 function status(value) {
   const node = document.getElementById('health'); node.textContent = value.label; node.dataset.status = value.status;
-  node.title = value.status === 'lab' ? 'Native Quick Share status is in the development panel. Workspace web services are deliberately off.' : value.status === 'ready' ? 'Local files and clipboard are available. See Connect device for your active pairing link.' : 'Waiting for local services. See Connect device for Airdrop relay or trusted LAN sharing.';
+  node.title = value.status === 'ready' ? 'Local files and clipboard are available. See Connect device for your active pairing link.' : 'Waiting for local services. See Connect device for Airdrop relay or trusted LAN sharing.';
 }
 function theme(value) {
   const preference = value;
@@ -40,12 +40,10 @@ try { theme(['light','dark','system'].includes(localStorage.getItem('airdrop-the
 window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener('change', () => { try { if (localStorage.getItem('airdrop-theme') === 'system') theme('system'); } catch {} });
 function navigate(view) {
   if (view === 'connect') { view = 'settings'; document.getElementById('connectionSettings').open = true; }
-  const previousView = activeView;
   activeView = view;
-  for (const name of ['transfer', 'native-sharing', 'files', 'clipboard', 'activity', 'settings']) document.getElementById('view-' + name).hidden = name !== view;
+  for (const name of ['transfer', 'files', 'clipboard', 'activity', 'settings']) document.getElementById('view-' + name).hidden = name !== view;
   document.querySelectorAll('[data-view]').forEach(button => { button.classList.toggle('selected', button.dataset.view === view); if (button.dataset.view === view) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
-  document.getElementById('viewLabel').textContent = view === 'native-sharing' ? 'Nearby Share' : view[0].toUpperCase() + view.slice(1);
-  if (previousView === 'native-sharing' && view !== previousView) window.dispatchEvent(new Event('nearby-share-leave'));
+  document.getElementById('viewLabel').textContent = view[0].toUpperCase() + view.slice(1);
   if (view === 'activity') loadActivity();
   if (view === 'files') fileExplorer.refresh();
   const heading = document.querySelector('#view-' + view + ' h1');
@@ -79,33 +77,24 @@ function renderQueue() {
   document.getElementById('queueSummary').textContent = files.length ? `${files.length} ${files.length === 1 ? 'file' : 'files'} · ${formatSize(total)} total` : 'Your next transfer starts here.';
   zipInput.disabled = busy || !!document.getElementById('sendDestination').value;
   document.getElementById('zipHint').textContent = total > MAX_ZIP ? 'Over 100 MiB. Send separately.' : 'Off: send individual files. On: one ZIP up to 100 MiB.';
-  sendButton.disabled = busy || !files.length || (document.body.dataset.quickshareLab === 'true' && !document.getElementById('sendDestination').value.startsWith('quick-share:')); sendButton.hidden = !files.length;
-  sendButton.replaceChildren(document.createTextNode(busy ? 'Sending…' : document.body.dataset.quickshareLab === 'true' && !document.getElementById('sendDestination').value ? 'Select a Quick Share recipient' : document.getElementById('sendDestination').value === 'guest' ? 'Create sharing link' : document.getElementById('sendDestination').value ? 'Send to device' : 'Send to workspace'), icon('send'));
+  sendButton.disabled = busy || !files.length; sendButton.hidden = !files.length;
+  sendButton.replaceChildren(document.createTextNode(busy ? 'Sending…' : document.getElementById('sendDestination').value === 'guest' ? 'Create sharing link' : document.getElementById('sendDestination').value ? 'Send to device' : 'Send to workspace'), icon('send'));
   document.getElementById('choose').disabled = busy || files.length > 0;
   document.body.classList.toggle('busy', busy);
   window.dispatchEvent(new CustomEvent('airdrop-queue', { detail: { sources: files.map(file => file.path) } }));
 }
 document.getElementById('sendDestination').addEventListener('change', renderQueue);
 document.getElementById('sendDestination').addEventListener('airdrop-destinations-updated', renderQueue);
-const latestPeerUpdates = new Map();
 let transferTarget = '', nativeRetry = null;
 function peerProgress(value) {
-  latestPeerUpdates.set(value.id, value);
-  if (latestPeerUpdates.size > 100) latestPeerUpdates.delete(latestPeerUpdates.keys().next().value);
   if (value.status === 'complete' && value.id === nativeRetry?.id) {
     nativeRetry = null; files = []; renderQueue();
-    message(value.transport === 'quick-share' ? 'Quick Share transfer completed.' : 'Received and verified on the other device.');
-  } else if (value.id === nativeRetry?.id && ['interrupted','declined','cancelled','outcome-unknown'].includes(value.status)) {
-    if (value.status === 'outcome-unknown') { message('Files sent. Recipient completion is unconfirmed; check the receiving device before sending again.'); return; }
+    message('Received and verified on the other device.');
+  } else if (value.id === nativeRetry?.id && ['interrupted','declined','cancelled'].includes(value.status)) {
     message(value.error || 'Transfer ' + value.status + '. Select Send to try again.', 'error');
   }
 }
 window.airdrop.onPeerProgress?.(peerProgress);
-window.airdrop.onSharingVerification?.(value => {
-  if (document.body.dataset.quickshareLab === 'true' && activeView === 'transfer') {
-    message(`Compare code ${value.code} with ${value.name || 'the receiving device'}, then accept on that device.`);
-  }
-});
 
 async function select(paths) {
   if (!paths.length || busy) return;
@@ -270,13 +259,7 @@ sendButton.onclick = async () => {
     }
     if (document.getElementById('sendDestination').value) {
       const targetId = document.getElementById('sendDestination').value;
-      const sent = await window.airdrop.sharing('send', { recipientId: targetId, sources: files.map(file => file.path), ...(nativeRetry?.peer === targetId && nativeRetry?.transport !== 'quick-share' ? { retryId: nativeRetry.id } : {}) });
-      if (sent.transferId) {
-        nativeRetry = { id: sent.transferId, peer: targetId, transport: 'quick-share' };
-        message('Quick Share started. Compare the confirmation code and accept on the receiving device.', 'pending');
-        if (latestPeerUpdates.has(sent.transferId)) peerProgress(latestPeerUpdates.get(sent.transferId));
-        return;
-      }
+      const sent = await window.airdrop.sharing('send', { recipientId: targetId, sources: files.map(file => file.path), ...(nativeRetry?.peer === targetId ? { retryId: nativeRetry.id } : {}) });
       if (sent.status !== 'complete') { nativeRetry = sent; throw Error(sent.error); }
       nativeRetry = null;
       files = []; message('Received and verified on the other device.'); return;

@@ -44,8 +44,7 @@ Normal sunucu yapılandırmasıyla proje kökünde `bash scripts/start-rust-serv
 | Bileşen | Rust'ta teslimat ve doğrulama |
 | --- | --- |
 | Yerel depolama ve servis | Yükleme ucu bağımsız Rust servisinde ve mevcut HTTP geçidinin isteğe bağlı yönlendirmesinde çalışıyor. Dosya gezgini uçlarını taşırken API yanıtlarını ve disk yerleşimini karşılaştır. Ardından clipboard, arşiv, misafir paylaşımı, bildirim ve bağlantı yönetimini taşı. |
-| Cihazlar arası aktarım | Eşleştirme, açık kullanıcı onayı, şifreleme, iptal, aktarım geçmişi ve kesintiden sonra devam etme davranışını koru. Mevcut Rust Quick Share çekirdeğiyle paketlenmiş Linux uygulamasını S24+ üzerinde iki yönde doğrula. |
-| Apple AirDrop | Ayrı bir Rust aktarım sağlayıcısı olarak geliştir. Mevcut AirDrop test aracıyla önce AWDL keşfini ve iPad Air 5 uyumunu ölç. Desteklenen donanımda kullanıcı onayıyla çift yönlü aktarımı doğrula. |
+| Cihazlar arası aktarım | Eşleştirme, açık kullanıcı onayı, şifreleme, iptal, aktarım geçmişi ve kesintiden sonra devam etme davranışını koru. Paketlenmiş uygulamada Linux cihazlar arası aktarımı iki yönde doğrula. |
 | Masaüstü ve web | Masaüstünde Rust uygulaması, tarayıcıda Rust/Wasm istemcisi oluştur. Dosya seçimi, yerel paylaşım, clipboard, bağlantı ve güncelleme akışlarını mevcut giriş noktalarıyla karşılaştır. Tarayıcıya özgü bağlantı kodu derleme sırasında üretilebilir. |
 | Röle ve dağıtım | Röle protokolünü, kurulum ve paketleme araçlarını taşı. İmzalı paket yükseltmesinde önceki uygulama verilerini, alım dizinini ve güncelleme kayıtlarını doğrula. |
 

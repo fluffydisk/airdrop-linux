@@ -1,4 +1,3 @@
 [workspace]
 members = ["rust"]
-exclude = ["network/quickshare"]
 resolver = "3"

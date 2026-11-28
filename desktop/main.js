@@ -15,14 +15,7 @@ const { workspaceUrl, checkConnection } = require('./connection');
 const { openFolder, dragFiles, withPortalFiles, retrieveClipboardFiles } = require('./file-integration');
 const paths = getPaths();
 const distribution = require('./core/lib/installation').distribution();
-const quickshareLab = require('./core/lib/sharing/lab-evidence').openLab({ directory: process.env.AIRDROP_QUICKSHARE_LAB_DIR, repository: path.resolve(__dirname, '..'), packaged: app.isPackaged, enabled: process.env.AIRDROP_EXPERIMENTAL_QUICK_SHARE === '1' });
-if (process.platform === 'linux' && quickshareLab) {
-  // Give all lab windows, including native consent dialogs, a distinct identity
-  // for narrowly scoped workspace isolation. Installed app windows keep theirs.
-  app.setName('airdrop-s24-lab');
-  app.setDesktopName('airdrop-s24-lab.desktop');
-  app.commandLine.appendSwitch('class', 'airdrop-s24-lab');
-} else if (process.platform === 'linux' && distribution.managed) {
+if (process.platform === 'linux' && distribution.managed) {
   // Match the installed desktop file for portal identity and window grouping.
   app.setDesktopName('io.github.fluffydisk.airdrop-linux.desktop');
   app.commandLine.appendSwitch('class', 'io.github.fluffydisk.airdrop-linux');
@@ -57,7 +50,7 @@ async function checkUpdate() {
 }
 function backgroundUpdate() {
   if (process.env.AIRDROP_DISABLE_UPDATE_CHECK || quitting) return;
-  if (updatePreferences.due({ automatic: automaticUpdates, busy: updateBusy, sending: sending || (nearby.busy || quickshare.busy), lastAttempt: lastUpdateAttempt })) checkUpdate();
+  if (updatePreferences.due({ automatic: automaticUpdates, busy: updateBusy, sending: sending || nearby.busy, lastAttempt: lastUpdateAttempt })) checkUpdate();
 }
 const desktopData = process.env.AIRDROP_DESKTOP_USER_DATA || paths.desktopData;
 fs.mkdirSync(desktopData, { recursive: true, mode: 0o700 });
@@ -83,40 +76,16 @@ function signInToProvider(){
   login.on('closed',()=>{providerLoginWindow=null;});
   login.loadURL(url.href);
 }
-let devicesReady, nearbyReady, quickshareReady;
+let devicesReady, nearbyReady;
 const nearby = new (require('./core/lib/nearby').Nearby)({
-  ...(quickshareLab ? { name: quickshareLab.receiverName, port: 0 } : {}),
   maintenanceRoot: paths.root, directory: path.join(desktopData, 'nearby'), inbox: path.join(process.env.AIRDROP_SHARE_DIR || paths.files, 'Received'),
   approve: async request => {
     if (!window || window.isDestroyed() || quitting) return false;
-    return require('./transfer-consent').approveTransfer(window, request, { dialog, lab: !!quickshareLab });
+    return require('./transfer-consent').approveTransfer(window, request, { dialog });
   }
 });
 nearby.on('progress', value => { if (window && !window.isDestroyed()) window.webContents.send('airdrop:peer-progress', value); });
-const quickshareDirectory = app.isPackaged
-  ? path.join(process.resourcesPath, 'quickshare', process.arch)
-  : path.resolve(__dirname, '../.cache/quickshare', process.arch);
-let quickshareMetadata = {};
-try { quickshareMetadata = JSON.parse(fs.readFileSync(path.join(quickshareDirectory, 'helper.json'), 'utf8')); } catch {}
-const packagedQuickShare = app.isPackaged && quickshareMetadata.desktopDefault === true;
-const nativeBluetooth = process.env.AIRDROP_QUICKSHARE_BLE_NATIVE !== '0' &&
-  (packagedQuickShare || process.env.AIRDROP_QUICKSHARE_BLE_NATIVE === '1');
-const quickshare = new (require('./core/lib/sharing/quickshare').QuickShare)({
-  enabled: process.env.AIRDROP_EXPERIMENTAL_QUICK_SHARE !== '0' &&
-    (packagedQuickShare || process.env.AIRDROP_EXPERIMENTAL_QUICK_SHARE === '1'),
-  helper: path.join(quickshareDirectory, 'airdrop-quickshare'), sha256: quickshareMetadata.sha256,
-  bleFastInit: process.env.AIRDROP_QUICKSHARE_BLE_FASTINIT === '1',
-  bleNative: nativeBluetooth,
-  classicReceive: packagedQuickShare && nativeBluetooth,
-  bleReceiveOnly: !!quickshareLab && process.env.AIRDROP_QUICKSHARE_BLE_RECEIVE_ONLY === '1',
-  directory: path.join(desktopData, 'quickshare'), inbox: nearby.store.inbox,
-  ...(quickshareLab ? { name: quickshareLab.receiverName, port: 0, protocolDiagnostics: true } : {}),
-  approve: request => quickshareLab ? quickshareLab.approve(() => nearby.approve(request)) : nearby.approve(request)
-});
-quickshareLab?.attach(quickshare);
-quickshare.on('progress', value => { if (window && !window.isDestroyed()) window.webContents.send('airdrop:peer-progress', { ...value, status: value.phase }); });
-quickshare.on('verification', value => { if (window && !window.isDestroyed()) window.webContents.send('airdrop:sharing-verification', value); });
-const sharing = new (require('./core/lib/sharing/broker').SharingBroker)({ nearby, devices, quickShare: quickshare });
+const sharing = new (require('./core/lib/sharing/broker').SharingBroker)({ nearby, devices });
 const shareDir = process.env.AIRDROP_SHARE_DIR || paths.files;
 let window, tray, timer, quitting = false, sending = false;
 let state = { status: 'offline', label: 'Checking services…' };
@@ -126,11 +95,6 @@ function ownWindow(event) {
   if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('Invalid IPC sender');
 }
 async function health() {
-  if (quickshareLab) {
-    state = { status: 'lab', label: 'Native Quick Share lab · workspace servers off' };
-    if (window && !window.isDestroyed()) window.webContents.send('airdrop:status', state);
-    return state;
-  }
   const check = async url => {
     try { return (await fetch(url, { signal: AbortSignal.timeout(3000) })).ok; } catch { return false; }
   };
@@ -154,7 +118,7 @@ async function readSettings() {
     const saved = JSON.parse(await fs.promises.readFile(path.join(app.getPath('userData'), 'settings.json'), 'utf8'));
     pwaUrl = workspaceUrl(saved.pwaUrl);
   } catch {}
-  return { pwaUrl, deviceName: quickshareLab ? quickshareLab.receiverName : os.hostname() };
+  return { pwaUrl, deviceName: os.hostname() };
 }
 async function openPwa() {
   if(devices.state.mode !== 'local')return shell.openExternal(`http://127.0.0.1:${process.env.AIRDROP_API_PORT || 6001}/ui/`);
@@ -172,57 +136,16 @@ async function openPwa() {
   }
   await shell.openExternal(url);
 }
-let nativeLifecycle = Promise.resolve();
-function queueNative(work) {
-  const operation = nativeLifecycle.then(work);
-  nativeLifecycle = operation.catch(() => {});
-  return operation;
-}
-function stopNativeView() {
-  if (!quickshareLab) void queueNative(() => quickshare.stop()).catch(() => {});
-}
 function registerIpc() {
   ipcMain.handle('airdrop:sharing', async (event, action, payload = {}) => {
     ownWindow(event); await devicesReady;
-    if (action === 'diagnostics') return quickshare.diagnostics();
-    if (action === 'diagnostic-rendered' && quickshareLab) {const d=require('./core/lib/sharing/quickshare-diagnostics');d.increment(quickshare.pipeline,'renderer_publications');for(const k of ['ready','unready'])quickshare.pipeline['renderer_'+k]=d.integer(payload?.[k],100);return;}
-    if (action === 'lab-info') return quickshareLab?.info() || { enabled: false };
     if (action === 'state') { await nearbyReady.catch(() => {}); return sharing.snapshot(); }
-    if (action === 'native-start' || action === 'native-stop') {
-      return queueNative(async () => {
-        await quickshareReady;
-        if (action === 'native-stop') {
-          if (quickshareLab) throw Error('Stop the laboratory receiver from its control interface.');
-          await quickshare.stop();
-          return quickshare.snapshot();
-        }
-        if (quickshareLab) return quickshare.snapshot();
-        const mode = payload.mode;
-        if (mode !== 'receive' && mode !== 'send') throw Error('Choose a Nearby Share mode.');
-        if (mode === 'send' && (!Array.isArray(payload.sources) || !payload.sources.length ||
-            payload.sources.length > 100 || !payload.sources.every(source => allowedPaths.has(source)))) throw Error('Choose files first.');
-        const rescan = mode === 'send' && payload.rescan === true;
-        if (quickshare.busy && (quickshare.mode !== mode || rescan)) throw Error('Finish or cancel the active Quick Share transfer first.');
-        if (quickshare.child && (quickshare.mode !== mode || rescan)) await quickshare.stop();
-        if (!quickshare.child) {
-          await nearbyReady.catch(() => {});
-          const name = nearby.name;
-          quickshare.name = Buffer.byteLength(name, 'utf8') <= 80 ? name : 'Airdrop Linux';
-        }
-        return quickshare.start(mode);
-      });
-    }
-    if (action === 'cancel') return payload.transport === 'quick-share' ? quickshare.cancel(payload.id) : nearby.cancel(payload.id);
+    if (action === 'cancel') return nearby.cancel(payload.id);
     if (action === 'invitation-stop') return sharing.stopInvitation();
     if (action === 'invitation-copy') { clipboard.writeText(sharing.invitationLink()); return; }
     if (action === 'invitation-start' || action === 'send') {
-      if (quickshareLab && (action !== 'send' || !payload.recipientId?.startsWith('quick-share:'))) throw Error('This laboratory tests native Quick Share only. Choose a Quick Share recipient.');
-      if ((!payload.retryId || payload.recipientId?.startsWith('quick-share:')) && (!Array.isArray(payload.sources) || payload.sources.length > 1000 || !payload.sources.every(p => allowedPaths.has(p)))) throw Error('Choose files first');
-      if (quickshareLab) quickshareLab.authorizeSources(payload.sources);
+      if (!payload.retryId && (!Array.isArray(payload.sources) || payload.sources.length > 1000 || !payload.sources.every(p => allowedPaths.has(p)))) throw Error('Choose files first');
       if (action === 'invitation-start') return sharing.startInvitation(payload);
-      if (payload.recipientId?.startsWith('quick-share:')) {
-        return queueNative(async () => { await quickshareReady; return sharing.send(payload); });
-      }
       await nearbyReady;
       return sharing.send(payload);
     }
@@ -238,7 +161,6 @@ function registerIpc() {
     if (action === 'cancel-incoming') return nearby.store.cancel(payload.id, payload.peer);
     if (action === 'inbox') return shell.openPath(nearby.store.inbox);
     if (action === 'send') {
-      if (quickshareLab) throw Error('This laboratory tests native Quick Share only. Use the Quick Share recipient selector.');
       if (!payload.retryId && (!Array.isArray(payload.sources) || !payload.sources.length || payload.sources.length > 1000 || !payload.sources.every(p => allowedPaths.has(p)))) throw Error('Choose files first');
       return nearby.send(payload.id, payload.sources, payload.retryId);
     }
@@ -254,7 +176,6 @@ function registerIpc() {
   });
   ipcMain.handle('airdrop:devices',async(event,action,payload)=>{
     ownWindow(event);await devicesReady;
-    if (quickshareLab && !['state', 'preferences'].includes(action)) throw Error('Use native Quick Share in the laboratory Transfer view; connection providers are not part of this test.');
     if(action==='guest-start'){
       let sources=[];
       if(payload?.selectFiles){const chosen=await dialog.showOpenDialog(window,{title:'Choose files for this guest session',properties:['openFile','multiSelections']});if(chosen.canceled)return null;sources=chosen.filePaths;}
@@ -303,13 +224,13 @@ function registerIpc() {
     }
     if (action === 'check') return checkUpdate();
     if (action === 'finish' && updateState.status === 'updated' && !distribution.managed) {
-      if (sending || (nearby.busy || quickshare.busy)) throw Error('Wait for the current transfer to finish before quitting');
+      if (sending || nearby.busy) throw Error('Wait for the current transfer to finish before quitting');
       await require('./core/lib/maintenance').drain(paths.root, 0);
       return app.quit();
     }
     if (action === 'recover') {
       if (distribution.managed || process.env.APPIMAGE || updateBusy || updateState.status !== 'recovery') throw Error('No interrupted standalone update to recover');
-      if (sending || (nearby.busy || quickshare.busy)) throw Error('Wait for the current transfer to finish before recovery');
+      if (sending || nearby.busy) throw Error('Wait for the current transfer to finish before recovery');
       updateBusy = true;
       try {
         await require('./core/lib/maintenance').drain(paths.root, 0);
@@ -320,12 +241,12 @@ function registerIpc() {
     }
     if (distribution.source === 'flatpak') {
       if (action === 'finish' && updateState.status === 'updated') {
-        if (sending || (nearby.busy || quickshare.busy)) throw Error('Wait for the current transfer to finish before quitting');
+        if (sending || nearby.busy) throw Error('Wait for the current transfer to finish before quitting');
         await require('./core/lib/maintenance').drain(paths.root, 0);
         return app.quit();
       }
       if (action !== 'install' || updateState.status !== 'available' || updateBusy) throw Error('Check for updates first');
-      if (sending || (nearby.busy || quickshare.busy)) throw Error('Wait for the current transfer to finish before updating');
+      if (sending || nearby.busy) throw Error('Wait for the current transfer to finish before updating');
       updateBusy = true; publishUpdate({...updateState,status:'installing',message:'Requesting the Flatpak update…'});
       try { await flatpakUpdates.install(value=>publishUpdate({...updateState,...value})); }
       catch(error){publishUpdate({...updateState,status:'error',message:error.message});}
@@ -347,7 +268,7 @@ function registerIpc() {
     try {
       const prepared = await updater.prepare(paths.root, release, { progress: fraction => publishUpdate({ ...release, status: 'downloading', progress: Math.round(fraction * 100), message: `Downloading update: ${Math.round(fraction * 100)}%` }) });
       publishUpdate({ ...release, status: 'installing', message: 'Finishing transfers, then restarting Airdrop. Linux may request service-management permission.' });
-      while (sending || (nearby.busy || quickshare.busy)) await new Promise(resolve => setTimeout(resolve, 100));
+      while (sending || nearby.busy) await new Promise(resolve => setTimeout(resolve, 100));
       await nearby.stop();
       await updater.launch(paths.root, prepared, process.pid);
       quitting = true; app.quit();
@@ -361,7 +282,7 @@ function registerIpc() {
   ipcMain.handle('airdrop:clipboard-share', (event, text) => { ownWindow(event); return operation(() => writeSharedClipboard(shareDir, text)); });
   ipcMain.handle('airdrop:choose', async event => {
     ownWindow(event);
-    const result = await dialog.showOpenDialog(window, { properties: ['openFile', 'multiSelections'], ...(quickshareLab ? { defaultPath: path.join(quickshareLab.root, 'fixtures') } : {}) });
+    const result = await dialog.showOpenDialog(window, { properties: ['openFile', 'multiSelections'] });
     for (const file of result.filePaths) allowedPaths.add(file);
     return result.filePaths;
   });
@@ -373,7 +294,6 @@ function registerIpc() {
   });
   ipcMain.handle('airdrop:send', async (event, sources, zip, destination = '') => {
     ownWindow(event);
-    if (quickshareLab) throw Error('Workspace sends are disabled in this native Quick Share laboratory.');
     if (sending) throw new Error('A transfer is already running');
     if (!Array.isArray(sources) || !sources.length || sources.length > 1000 || !sources.every(file => allowedPaths.has(file)) || typeof zip !== 'boolean') throw new Error('Choose files first');
     sending = true;
@@ -485,7 +405,7 @@ else {
     if (distribution.source === 'snap' && !quitting) {
       event.preventDefault(); quitting = true;
       require('./core/lib/backend-control').request(paths.root,'stop')
-        .then(() => Promise.all([queueNative(() => sharing.stop()), devices.stop(), nearby.stop()])).then(() => app.quit())
+        .then(() => Promise.all([sharing.stop(), devices.stop(), nearby.stop()])).then(() => app.quit())
         .catch(error => {
           quitting = false;
           console.error('Could not stop sharing:',error.message);
@@ -493,28 +413,23 @@ else {
         });
       return;
     }
-    if(!quitting){event.preventDefault();quitting=true;quickshareLab?.evidence.event('shutdown-requested');Promise.all([queueNative(() => sharing.stop()), devices.stop(), nearby.stop()]).finally(()=>app.quit());return;}
+    if(!quitting){event.preventDefault();quitting=true;Promise.all([sharing.stop(), devices.stop(), nearby.stop()]).finally(()=>app.quit());return;}
     quitting = true; clearInterval(timer); clearInterval(updateTimer); });
   app.whenReady().then(async () => {
     devicesReady = devices.initialize();
     nearbyReady = nearby.initialize().catch(error => { console.error('Nearby unavailable:', error.message); throw error; });
     nearbyReady.catch(() => {});
-    quickshareReady = (quickshareLab ? quickshare.start() : Promise.resolve()).catch(error => { quickshare.failure(error.message, false); }).finally(() => quickshareLab?.ready());
     Menu.setApplicationMenu(null);
-    const windowTitle = quickshareLab ? 'Airdrop S24 Lab — DEVELOPMENT ' + quickshareLab.marker.commit.slice(0, 12) : 'Airdrop';
+    const windowTitle = 'Airdrop';
     window = new BrowserWindow({ width: 1080, height: 840, minWidth: 620, minHeight: 650, show: false, backgroundColor: '#f2f2f7', title: windowTitle,
       icon: path.join(__dirname, 'core/ui/icon-192.png'),
       webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
-    window.once('ready-to-show', () => quickshareLab ? window.showInactive() : window.show());
-    if (quickshareLab) window.on('page-title-updated', event => { event.preventDefault(); window.setTitle(windowTitle); });
+    window.once('ready-to-show', () => window.show());
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', event => event.preventDefault());
     window.webContents.session.setPermissionRequestHandler((contents, permission, callback) => callback(false));
     registerIpc();
     await window.loadFile(path.join(__dirname, 'index.html'));
-    if (quickshareLab) {
-      window.setTitle(windowTitle);
-    }
     // Without a StatusNotifier host, stay a normal window application.
     if (!process.env.AIRDROP_DISABLE_TRAY) {
       try {
@@ -526,9 +441,7 @@ else {
         }
       } catch (error) { console.warn('Tray unavailable:', error.message); }
     }
-    window.on('hide', stopNativeView);
-    window.webContents.on('render-process-gone', stopNativeView);
-    window.on('closed', () => { stopNativeView(); window = null; });
+    window.on('closed', () => { window = null; });
     window.on('close', event => { if (!quitting && backgroundPolicy.active) { event.preventDefault(); window.hide(); } });
     await devicesReady;
     const backgroundRequest=backgroundPolicy.set(devices.preferences.background),backgroundGeneration=backgroundPolicy.generation;
@@ -547,5 +460,4 @@ else {
     if (!process.env.AIRDROP_DISABLE_UPDATE_CHECK) updateTimer = setInterval(backgroundUpdate, 60000);
   }).catch(error => { console.error(error); app.quit(); });
   app.on('window-all-closed', () => { if (!backgroundPolicy.active) app.quit(); });
-  app.once('will-quit', () => quickshareLab?.close());
 }

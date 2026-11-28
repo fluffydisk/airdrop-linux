@@ -6,7 +6,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { execFileSync: run } = require('node:child_process');
 const { desktopProfile } = require('./desktop-apparmor');
-const { copyReleaseInput, stageQuickShare } = require('./release-inputs');
+const { copyReleaseInput } = require('./release-inputs');
 const root = path.resolve(__dirname,'..');
 const pkg = require('../package.json');
 const pins = require('../packaging/runtime-sources.json');
@@ -50,7 +50,6 @@ async function stage(target, {source='apt', arch=process.arch, desktop=path.join
   await fs.copyFile(license,path.join(target,'runtime/DUFS-LICENSE'));
   await normalizePayload(target,arch);
   if (arch === process.arch && ['apt', 'rpm', 'aur'].includes(source)) {
-    await stageQuickShare(root, path.join(target, 'desktop'));
   }
   await deduplicatePayload(target);
 }
