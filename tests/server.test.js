@@ -161,3 +161,79 @@ test('cancelled archive stream releases sources and subsequent downloads work', 
   const archive = await JSZip.loadAsync(Buffer.from(await next.arrayBuffer()));
   assert.equal(await archive.file('next.txt').async('string'), 'next');
 });
+
+test('Rust subscription storage reads legacy JSON and preserves a refresh during expiry', {
+  skip: !process.env.AIRDROP_TEST_RUST_HTTP, timeout: 10000
+}, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airdrop-rust-push-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const share = path.join(root, 'share');
+  await fs.mkdir(share);
+  const file = path.join(root, 'subscriptions.json');
+  const old = sub('legacy'), newer = { ...old, expirationTime: 3600 };
+  await fs.writeFile(file, JSON.stringify([old, { endpoint: 'invalid' }]));
+  const child = spawn(process.env.AIRDROP_TEST_RUST_HTTP, [share, '0', '--managed', root], {
+    stdio: ['pipe', 'pipe', 'inherit']
+  });
+  t.after(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exit = once(child, 'exit');
+    child.stdin.end();
+    await exit;
+  });
+  const ready = await Promise.race([
+    once(child.stdout, 'data').then(([data]) => data.toString().trim()),
+    once(child, 'exit').then(() => { throw Error('Rust subscription service exited early'); })
+  ]);
+  const endpoint = new URL('/internal/subscriptions', ready.replace('Listening on ', ''));
+  const { dev, ino } = await fs.stat(share, { bigint: true });
+  const subscriptions = async command => {
+    const response = await fetch(endpoint, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-airdrop-workspace': `${dev}:${ino}` },
+      body: JSON.stringify(command)
+    });
+    if (!response.ok) throw Object.assign(Error('Subscription request failed'), { status: response.status });
+    return response.json();
+  };
+  let started, release, waitForRefresh = true;
+  const startedSending = new Promise(resolve => { started = resolve; });
+  const refreshFinished = new Promise(resolve => { release = resolve; });
+  const service = createServer({
+    watchDir: share, stateDir: root, watch: false, subscriptionCommand: subscriptions,
+    sendNotification: async () => {
+      if (waitForRefresh) {
+        started(); await refreshFinished;
+      }
+      throw { statusCode: 410 };
+    }
+  });
+  const listener = service.app.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  t.after(async () => {
+    service.close();
+    listener.closeAllConnections();
+    await new Promise(resolve => listener.close(resolve));
+  });
+  const subscribe = value => fetch('http://127.0.0.1:' + listener.address().port + '/subscribe', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value)
+  });
+  assert.deepEqual(await service.getSubscriptions(), [old]);
+  assert.equal((await subscribe({ ...old, endpoint: 'http://push.example/invalid' })).status, 400);
+  const delivery = service.notifyAll({ body: 'update' });
+  await startedSending;
+  try {
+    assert.equal((await subscribe(newer)).status, 201);
+  } finally {
+    release();
+  }
+  await delivery;
+  assert.deepEqual(await service.getSubscriptions(), [newer]);
+  assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')), [newer]);
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  waitForRefresh = false;
+  await service.notifyAll({ body: 'expire' });
+  assert.deepEqual(await service.getSubscriptions(), []);
+  assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')), []);
+});

@@ -2,6 +2,7 @@
 pub mod archive;
 pub mod clipboard;
 pub mod snapshot;
+pub mod subscriptions;
 pub mod trash;
 use std::collections::HashSet;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};

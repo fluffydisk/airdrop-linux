@@ -4,7 +4,9 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use airdrop_workspace::{Workspace, archive, clipboard, shared_path, snapshot, trash};
+use airdrop_workspace::{
+    Workspace, archive, clipboard, shared_path, snapshot, subscriptions, trash,
+};
 use axum::body::Body;
 use axum::extract::{Path, State, rejection::PathRejection};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
@@ -24,12 +26,13 @@ struct Server {
     origin: String,
     file_operations: Arc<Semaphore>,
     trash_lock: std::sync::Mutex<()>,
+    subscriptions: Option<std::sync::Mutex<subscriptions::Store>>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "Usage: airdrop-http DIRECTORY [PORT] [--managed]";
+    let usage = "Usage: airdrop-http DIRECTORY [PORT] [--managed [PUSH_STATE_DIR]]";
     let directory = args.next().ok_or(usage)?;
     if directory == "--help" && args.len() == 0 {
         println!("{usage}");
@@ -44,6 +47,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => false,
         _ => return Err(usage.into()),
     };
+    let subscriptions = if managed {
+        args.next()
+            .map(|path| subscriptions::Store::open(&PathBuf::from(path)))
+            .transpose()?
+            .map(std::sync::Mutex::new)
+    } else {
+        None
+    };
     if args.len() != 0 {
         return Err(usage.into());
     }
@@ -57,6 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         authority,
         file_operations: Arc::new(Semaphore::new(8)),
         trash_lock: std::sync::Mutex::new(()),
+        subscriptions,
     });
     let shutdown = if managed {
         let (closed, shutdown) = tokio::sync::oneshot::channel();
@@ -84,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/copy", post(copy_files))
             .route("/internal/trash", post(trash_operation))
             .route("/internal/snapshot", get(notification_snapshot))
+            .route("/internal/subscriptions", post(subscription_operation))
             .route(
                 "/internal/clipboard",
                 get(clipboard_text)
@@ -600,6 +613,66 @@ async fn notification_snapshot(
     {
         Ok(Ok(snapshot)) => Json(snapshot).into_response(),
         _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File scan failed"),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum SubscriptionRequest {
+    List,
+    Upsert { subscription: serde_json::Value },
+    Expire { generation: String },
+}
+
+async fn subscription_operation(
+    State(state): State<Arc<Server>>,
+    headers: HeaderMap,
+    uri: Uri,
+    request: Result<Json<SubscriptionRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
+    }
+    if state.subscriptions.is_none() {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "Push subscription store is unavailable",
+        );
+    }
+    let Ok(Json(request)) = request else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid push subscription");
+    };
+    let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent file operations",
+        );
+    };
+    match tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let _permit = permit;
+        let mut store = state
+            .subscriptions
+            .as_ref()
+            .expect("configured subscription store")
+            .lock()
+            .map_err(|_| io::Error::other("subscription lock poisoned"))?;
+        match request {
+            SubscriptionRequest::List => return Ok(json!(store.list())),
+            SubscriptionRequest::Upsert { subscription } => store.upsert(subscription)?,
+            SubscriptionRequest::Expire { generation } => store.expire(&generation)?,
+        }
+        Ok(json!({ "ok": true }))
+    })
+    .await
+    {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+            problem(StatusCode::BAD_REQUEST, "Invalid push subscription")
+        }
+        _ => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Push subscription operation failed",
+        ),
     }
 }
 
