@@ -60,6 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/explorer/{name}", put(upload))
             .route("/internal/explorer/{name}/{directory}", put(upload))
             .route("/internal/download", post(download))
+            .route("/internal/move", post(move_files))
             .route("/internal/folders", get(folders).post(folders))
             .route("/internal/folders/{directory}", get(folders).post(folders))
             .with_state(state),
@@ -231,6 +232,55 @@ async fn download(
         Body::from_stream(stream),
     )
         .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct MoveRequest {
+    directory: String,
+    paths: Vec<String>,
+}
+
+async fn move_files(
+    State(state): State<Arc<Server>>,
+    headers: HeaderMap,
+    uri: Uri,
+    request: Result<Json<MoveRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
+    }
+    let Ok(Json(request)) = request else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid move selection");
+    };
+    let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent file operations",
+        );
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        state
+            .workspace
+            .move_files(&request.directory, &request.paths)
+    })
+    .await
+    {
+        Ok(Ok(results)) => Json(results).into_response(),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            problem(StatusCode::NOT_FOUND, "Shared file or folder not found")
+        }
+        Ok(Err(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+            problem(StatusCode::CONFLICT, "A file with this name already exists")
+        }
+        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
+            problem(StatusCode::BAD_REQUEST, &error.to_string())
+        }
+        Ok(Err(error)) if matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::NOTDIR.raw_os_error() || code == rustix::io::Errno::LOOP.raw_os_error()) => {
+            problem(StatusCode::BAD_REQUEST, "Invalid shared path")
+        }
+        _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
+    }
 }
 
 fn encode_filename(name: &str) -> String {

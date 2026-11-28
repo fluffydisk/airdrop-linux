@@ -1,10 +1,9 @@
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Write};
 
 use zip::write::SimpleFileOptions;
 
-use crate::{Workspace, shared_path, validate_name};
+use crate::{Workspace, selection, shared_path, validate_name};
 
 const MAX_ENTRIES: usize = 1000;
 
@@ -15,34 +14,8 @@ pub struct ArchiveEntry {
 
 /// Resolve and open every entry before starting a response.
 pub fn collect(workspace: &Workspace, paths: &[String]) -> io::Result<Vec<ArchiveEntry>> {
-    if paths.is_empty() || paths.len() > MAX_ENTRIES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Select 1–1000 items",
-        ));
-    }
-    let selected: HashSet<&str> = paths.iter().map(String::as_str).collect();
-    for path in &selected {
-        if path.encode_utf16().count() > 4096 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid shared path",
-            ));
-        }
-        for component in path.split('/') {
-            validate_name(component)?;
-        }
-    }
     let mut entries = Vec::new();
-    let mut seen = HashSet::new();
-    for path in paths {
-        if !seen.insert(path)
-            || path
-                .match_indices('/')
-                .any(|(at, _)| selected.contains(&path[..at]))
-        {
-            continue;
-        }
+    for path in selection(paths)? {
         if let Some((directory, name)) = path.rsplit_once('/') {
             visit(
                 &workspace.subdirectory(directory)?,

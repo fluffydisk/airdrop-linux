@@ -1,12 +1,13 @@
 //! File storage shared by the Rust application entry points.
 pub mod archive;
+use std::collections::HashSet;
 use std::fs::{File, Permissions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{self, AtFlags, Mode, OFlags};
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 
 #[derive(serde::Serialize, Debug, PartialEq, Eq)]
 pub struct StoredFile {
@@ -22,6 +23,12 @@ pub struct Entry {
     pub kind: &'static str,
     pub size: u64,
     pub modified: f64,
+}
+
+#[derive(serde::Serialize)]
+pub struct MoveResult {
+    pub path: String,
+    pub unchanged: bool,
 }
 
 pub struct Workspace {
@@ -128,6 +135,75 @@ impl Workspace {
         ))
     }
 
+    pub fn move_files(&self, destination: &str, paths: &[String]) -> io::Result<Vec<MoveResult>> {
+        let paths = selection(paths)?;
+        let target;
+        let target = if destination.is_empty() {
+            self
+        } else {
+            target = self.subdirectory(destination)?;
+            &target
+        };
+        let mut results = Vec::with_capacity(paths.len());
+        for path in paths {
+            let (relative, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let parent;
+            let parent = if relative.is_empty() {
+                self
+            } else {
+                parent = self.subdirectory(relative)?;
+                &parent
+            };
+            let original = fs::statat(&parent.directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(original.st_mode) != FileType::RegularFile {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Only regular files can be moved",
+                ));
+            }
+            let unchanged = relative == destination;
+            if !unchanged {
+                parent.move_file(target, name, &original)?;
+            }
+            results.push(MoveResult {
+                path: shared_path(destination, name),
+                unchanged,
+            });
+        }
+        Ok(results)
+    }
+
+    fn move_file(&self, target: &Self, name: &str, original: &fs::Stat) -> io::Result<()> {
+        fs::linkat(
+            &self.directory,
+            name,
+            &target.directory,
+            name,
+            AtFlags::empty(),
+        )?;
+        let linked = fs::statat(&target.directory, name, AtFlags::SYMLINK_NOFOLLOW);
+        let result = (|| {
+            let linked = linked.as_ref().map_err(|error| *error)?;
+            let latest = fs::statat(&self.directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if !same_file(original, linked) || !same_file(original, &latest) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "File changed during move",
+                ));
+            }
+            fs::unlinkat(&self.directory, name, AtFlags::empty())?;
+            Ok(())
+        })();
+        if result.is_err()
+            && let Ok(linked) = linked
+            && fs::statat(&target.directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|current| same_file(&linked, &current))
+        {
+            fs::unlinkat(&target.directory, name, AtFlags::empty())?;
+        }
+        result
+    }
+
     fn descriptor_path(&self) -> PathBuf {
         PathBuf::from("/proc/self/fd").join(self.directory.as_raw_fd().to_string())
     }
@@ -205,6 +281,42 @@ impl Workspace {
             "no available file name",
         ))
     }
+}
+
+fn same_file(left: &fs::Stat, right: &fs::Stat) -> bool {
+    left.st_dev == right.st_dev && left.st_ino == right.st_ino
+}
+
+fn selection(paths: &[String]) -> io::Result<Vec<&str>> {
+    if paths.is_empty() || paths.len() > 1000 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Select 1–1000 items",
+        ));
+    }
+    let selected: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    for path in &selected {
+        if path.encode_utf16().count() > 4096 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid shared path",
+            ));
+        }
+        for component in path.split('/') {
+            validate_name(component)?;
+        }
+    }
+    let mut seen = HashSet::new();
+    Ok(paths
+        .iter()
+        .map(String::as_str)
+        .filter(|path| {
+            seen.insert(*path)
+                && !path
+                    .match_indices('/')
+                    .any(|(at, _)| selected.contains(&path[..at]))
+        })
+        .collect())
 }
 
 fn validate_name(name: &str) -> io::Result<()> {

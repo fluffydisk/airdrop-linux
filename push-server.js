@@ -206,7 +206,11 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     folders: rustUploadPort && ((req, res, directory, name) =>
       forwardRustFolders(req, res, watchDir, Number(rustUploadPort), directory, name)),
     download: rustUploadPort && ((req, res, paths) =>
-      forwardRustDownload(req, res, watchDir, Number(rustUploadPort), paths))
+      forwardRustDownload(req, res, watchDir, Number(rustUploadPort), paths)),
+    move: rustUploadPort && ((req, res, directory, paths) =>
+      forwardRust(req, res, watchDir, Number(rustUploadPort), '/internal/move', {
+        payload: Buffer.from(JSON.stringify({ directory, paths }))
+      }))
   }));
   app.get('/version', (req, res) => res.json({ version: require('./package.json').version }));
   app.get('/vapid-public-key', (req, res) => res.send(process.env.VAPID_PUBLIC_KEY || ''));

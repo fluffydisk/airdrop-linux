@@ -138,7 +138,7 @@ test('sending an existing file back to its own folder does not create a duplicat
  const results=await require('../lib/transfer').sendFiles(root,[path.join(root,'same.txt')]);assert.equal(results[0].unchanged,true);assert.deepEqual(await fs.readdir(root),['same.txt']);
 });
 
-test('Rust-backed explorer uses the gateway for folders, uploads and archive downloads', {
+test('Rust-backed explorer uses the gateway for folders, uploads, archive downloads and moves', {
   skip: !process.env.AIRDROP_TEST_RUST_HTTP,
   timeout: 10000
 }, async t => {
@@ -236,4 +236,27 @@ test('Rust-backed explorer uses the gateway for folders, uploads and archive dow
   const withHidden = await JSZip.loadAsync(await (await download({ path: 'Belgeler' })).arrayBuffer());
   assert.equal(withHidden.file('Belgeler/.hidden'), null);
   assert.ok(withHidden.files['Belgeler/İç (1)/'].dir);
+  const move = (directory, paths) => fetch(base + '/move', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ directory, paths })
+  });
+  const original = await fs.stat(path.join(root, document));
+  const unchanged = await move('Belgeler/İç', [document, document]);
+  assert.deepEqual(await unchanged.json(), [{ path: document, unchanged: true }]);
+  const moved = await move('Belgeler/İç (1)', [document]);
+  assert.deepEqual(await moved.json(), [{ path: 'Belgeler/İç (1)/ü.txt', unchanged: false }]);
+  const newPath = path.join(root, 'Belgeler/İç (1)/ü.txt');
+  assert.equal((await fs.stat(newPath)).ino, original.ino);
+  await assert.rejects(fs.stat(path.join(root, document)), { code: 'ENOENT' });
+  await fs.writeFile(path.join(root, document), 'new');
+  const conflict = await move('Belgeler/İç (1)', [document]);
+  assert.equal(conflict.status, 409);
+  assert.deepEqual(await conflict.json(), { error: 'A file with this name already exists' });
+  assert.equal(await fs.readFile(path.join(root, document), 'utf8'), 'new');
+  assert.deepEqual(await fs.readFile(newPath), Buffer.from([0,128,255]));
+  await fs.symlink(temp, path.join(root, 'Belgeler', 'outside'));
+  assert.equal((await move('Belgeler/İç (1)', ['Belgeler/outside'])).status, 400);
+  assert.equal((await move('Belgeler/outside', [document])).status, 400);
+  assert.equal((await move('Belgeler/İç (1)', ['Belgeler/İç'])).status, 400);
+
 });
