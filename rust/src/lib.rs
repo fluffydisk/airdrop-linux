@@ -1,6 +1,7 @@
 //! File storage shared by the Rust application entry points.
 pub mod archive;
 pub mod clipboard;
+pub mod push;
 pub mod snapshot;
 pub mod subscriptions;
 pub mod trash;

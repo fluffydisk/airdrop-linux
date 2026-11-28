@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use airdrop_workspace::{
-    Workspace, archive, clipboard, shared_path, snapshot, subscriptions, trash,
+    Workspace, archive, clipboard, push, shared_path, snapshot, subscriptions, trash,
 };
 use axum::body::Body;
 use axum::extract::{Path, State, rejection::PathRejection};
@@ -27,6 +27,8 @@ struct Server {
     file_operations: Arc<Semaphore>,
     trash_lock: std::sync::Mutex<()>,
     subscriptions: Option<std::sync::Mutex<subscriptions::Store>>,
+    push: Option<push::Sender>,
+    push_deliveries: Semaphore,
 }
 
 #[tokio::main]
@@ -58,6 +60,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() != 0 {
         return Err(usage.into());
     }
+    let push = if subscriptions.is_some() {
+        match (
+            std::env::var("VAPID_PUBLIC_KEY")
+                .ok()
+                .filter(|value| !value.is_empty()),
+            std::env::var("VAPID_PRIVATE_KEY")
+                .ok()
+                .filter(|value| !value.is_empty()),
+        ) {
+            (Some(public), Some(private)) => Some(push::Sender::new(
+                &public,
+                &private,
+                std::env::var("VAPID_CONTACT_EMAIL")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| "mailto:example@example.com".into()),
+            )?),
+            (None, None) => None,
+            _ => return Err("Both VAPID keys are required".into()),
+        }
+    } else {
+        None
+    };
     let workspace = Workspace::open(&PathBuf::from(directory))?;
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
@@ -69,6 +94,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         file_operations: Arc::new(Semaphore::new(8)),
         trash_lock: std::sync::Mutex::new(()),
         subscriptions,
+        push,
+        push_deliveries: Semaphore::new(8),
     });
     let shutdown = if managed {
         let (closed, shutdown) = tokio::sync::oneshot::channel();
@@ -97,6 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/trash", post(trash_operation))
             .route("/internal/snapshot", get(notification_snapshot))
             .route("/internal/subscriptions", post(subscription_operation))
+            .route("/internal/push", post(send_push))
             .route(
                 "/internal/clipboard",
                 get(clipboard_text)
@@ -673,6 +701,64 @@ async fn subscription_operation(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Push subscription operation failed",
         ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PushRequest {
+    generation: uuid::Uuid,
+    payload: String,
+}
+
+async fn send_push(
+    State(state): State<Arc<Server>>,
+    headers: HeaderMap,
+    uri: Uri,
+    request: Result<Json<PushRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
+    }
+    let Some(sender) = &state.push else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Push delivery is unavailable",
+        );
+    };
+    let Ok(Json(request)) = request else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid push request");
+    };
+    let Ok(_permit) = state.push_deliveries.try_acquire() else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent push deliveries",
+        );
+    };
+    let store_state = Arc::clone(&state);
+    let subscription = tokio::task::spawn_blocking(move || {
+        store_state
+            .subscriptions
+            .as_ref()
+            .and_then(|store| store.lock().ok())
+            .map(|store| store.find(request.generation))
+    })
+    .await;
+    let subscription = match subscription {
+        Ok(Some(Some(subscription))) => subscription,
+        Ok(Some(None)) => return Json(json!({ "ok": true })).into_response(),
+        _ => {
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Push subscription operation failed",
+            );
+        }
+    };
+    match sender.send(subscription, request.payload.as_bytes()).await {
+        push::Delivery::Delivered => Json(json!({ "ok": true })).into_response(),
+        push::Delivery::Gone => problem(StatusCode::GONE, "Push subscription expired"),
+        push::Delivery::NotFound => problem(StatusCode::NOT_FOUND, "Push subscription not found"),
+        push::Delivery::Failed => problem(StatusCode::BAD_GATEWAY, "Push delivery failed"),
+        push::Delivery::TimedOut => problem(StatusCode::GATEWAY_TIMEOUT, "Push delivery timed out"),
     }
 }
 

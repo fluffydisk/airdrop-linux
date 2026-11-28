@@ -4,7 +4,7 @@ Hedef, Airdrop Linux'un masaüstü uygulamasını, yerel servisini, web istemcis
 
 ## İlk parçayı çalıştırma
 
-Linux'ta, proje kökünden sabitlenmiş Rust araç zinciriyle derle ve geçici bir dizinde dene.
+Linux'ta derleme için `pkg-config` ve OpenSSL geliştirme başlıkları gerekir. Proje kökünden sabitlenmiş Rust araç zinciriyle derle ve geçici bir dizinde dene.
 
 ```sh
 cargo build --locked
@@ -35,7 +35,7 @@ Başarılı yükleme HTTP 201 ve `{"name":"not.txt","size":8}` döndürür. Serv
 
 ## Tek komutla kaynak sunucusunu çalıştırma
 
-Normal sunucu yapılandırmasıyla proje kökünde `bash scripts/start-rust-server.sh` çalıştır. Bu komut Rust ikilisini derler, Rust servisini sunucunun paylaşım diziniyle boş bir yerel portta başlatır ve mevcut HTTP geçidini ona bağlar. Sunucunun VAPID yapılandırması mevcut kaynak başlatıcısındaki gibi gereklidir. Sunucuyu durdurunca Rust servisi de kapanır. Bu başlatmada bildirimlerin kullandığı klasör taraması Rust tarafından yapılır. Mevcut dosyalar ilk taramada bildirim oluşturmaz. Yönetilen Rust servisi Web Push aboneliklerini mevcut JSON biçiminde saklar ve günceller. Web Push gönderimi bu aşamada Node.js üzerinden yapılır.
+Normal sunucu yapılandırmasıyla proje kökünde `bash scripts/start-rust-server.sh` çalıştır. Bu komut Rust ikilisini derler, Rust servisini sunucunun paylaşım diziniyle boş bir yerel portta başlatır ve mevcut HTTP geçidini ona bağlar. Sunucunun VAPID yapılandırması mevcut kaynak başlatıcısındaki gibi gereklidir. Sunucuyu durdurunca Rust servisi de kapanır. Bu başlatmada bildirimlerin kullandığı klasör taraması Rust tarafından yapılır. Mevcut dosyalar ilk taramada bildirim oluşturmaz. Yönetilen Rust servisi Web Push aboneliklerini mevcut JSON biçiminde saklar ve günceller. Rust servisi mevcut VAPID anahtarlarıyla bildirimleri imzalar, şifreler ve HTTPS üzerinden gönderir. Bildirim hizmetinden 404 veya 410 alındığında geçit, bu sırada yenilenmemiş abonelikleri siler.
 
 Önceden derlenmiş bir ikili kullanmak için `AIRDROP_RUST_HTTP_BIN` ile yolunu verip `npm start` çalıştırabilirsin. Ayrı başlatılan bir Rust servisine bağlanmak için `AIRDROP_RUST_UPLOAD_PORT` mevcut seçenektir. Bu iki seçenek aynı başlatmada birlikte kullanılmaz.
 

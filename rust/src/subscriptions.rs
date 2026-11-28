@@ -45,6 +45,13 @@ impl Store {
         &self.records
     }
 
+    pub fn find(&self, generation: Uuid) -> Option<Value> {
+        self.records
+            .iter()
+            .find(|record| record.generation == generation)
+            .map(|record| record.value.clone())
+    }
+
     pub fn upsert(&mut self, value: Value) -> io::Result<()> {
         if !valid(&value) {
             return Err(io::Error::new(

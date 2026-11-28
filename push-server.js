@@ -162,7 +162,7 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
         ? await subscriptionCommand({ action: 'list' })
         : subscriptions.map(value => ({ value }));
       for (const { value: sub, generation } of records) {
-        try { await sendNotification(sub, JSON.stringify(payload)); }
+        try { await sendNotification(sub, JSON.stringify(payload), generation); }
         catch (error) {
           if ([404, 410].includes(error.statusCode)) {
             // A subscription refreshed during the request must not be discarded.
@@ -389,8 +389,8 @@ async function main() {
   if (!process.env.VAPID_PUBLIC_KEY || !process.env.VAPID_PRIVATE_KEY) {
     throw Error('VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are required. See .env.example.');
   }
-  webpush.setVapidDetails(process.env.VAPID_CONTACT_EMAIL || 'mailto:example@example.com', process.env.VAPID_PUBLIC_KEY, process.env.VAPID_PRIVATE_KEY);
   const binary = process.env.AIRDROP_RUST_HTTP_BIN;
+  if (!binary) webpush.setVapidDetails(process.env.VAPID_CONTACT_EMAIL || 'mailto:example@example.com', process.env.VAPID_PUBLIC_KEY, process.env.VAPID_PRIVATE_KEY);
   if (binary && process.env.AIRDROP_RUST_UPLOAD_PORT) {
     throw Error('Choose either the managed Rust binary or an external Rust port.');
   }
@@ -405,8 +405,16 @@ async function main() {
     }
     const readSnapshot = rust && (() => rustJson(watchDir, rust.port, '/internal/snapshot'));
     const subscriptionCommand = rust && (command => rustJson(watchDir, rust.port, '/internal/subscriptions', command));
+    const sendNotification = rust && (async (_subscription, payload, generation) => {
+      try {
+        await rustJson(watchDir, rust.port, '/internal/push', { generation, payload });
+      } catch (error) {
+        error.statusCode = error.status;
+        throw error;
+      }
+    });
     const initialSnapshot = readSnapshot && await readSnapshot();
-    service = createServer({ watchDir, stateDir, rustUploadPort: rust?.port, readSnapshot, initialSnapshot, subscriptionCommand });
+    service = createServer({ watchDir, stateDir, rustUploadPort: rust?.port, readSnapshot, initialSnapshot, subscriptionCommand, sendNotification });
     const { createGateway } = require('./lib/gateway');
     const gateway = createGateway({ api: service.app, uiDir: process.env.AIRDROP_UI_DIR || getPaths().ui });
     const server = gateway.listen(process.env.PORT || 6001, '127.0.0.1', () => console.log('Airdrop API listening on localhost'));

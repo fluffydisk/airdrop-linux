@@ -237,3 +237,104 @@ test('Rust subscription storage reads legacy JSON and preserves a refresh during
   assert.deepEqual(await service.getSubscriptions(), []);
   assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')), []);
 });
+
+test('managed Rust Web Push signs and encrypts HTTPS deliveries', {
+  skip: !process.env.AIRDROP_TEST_RUST_HTTP, timeout: 10000
+}, async t => {
+  const { execFileSync, spawn } = require('node:child_process');
+  const { createDecipheriv, createECDH, createPublicKey, hkdfSync, randomBytes, verify } = require('node:crypto');
+  const { once } = require('node:events');
+  const { createServer: createHttpsServer } = require('node:https');
+  const { generateVAPIDKeys } = require('web-push');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airdrop-web-push-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const share = path.join(root, 'share');
+  await fs.mkdir(share);
+  const keyFile = path.join(root, 'key.pem');
+  const certificate = path.join(root, 'certificate.pem');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', keyFile, '-out', certificate],
+  { stdio: 'ignore' });
+  const requests = [];
+  let status = 201;
+  const listener = createHttpsServer({ key: await fs.readFile(keyFile), cert: await fs.readFile(certificate) }, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push({ headers: req.headers, method: req.method, path: req.url, body: Buffer.concat(chunks) });
+    res.writeHead(status).end();
+  }).listen(0, '127.0.0.1');
+  t.after(() => {
+    listener.closeAllConnections();
+    return new Promise(resolve => listener.close(resolve));
+  });
+  await once(listener, 'listening');
+  const origin = 'https://127.0.0.1:' + listener.address().port;
+
+  const { publicKey, privateKey } = generateVAPIDKeys();
+  const subject = 'mailto:push@example.com';
+  const child = spawn(process.env.AIRDROP_TEST_RUST_HTTP, [share, '0', '--managed', root], {
+    env: { ...process.env, VAPID_PUBLIC_KEY: publicKey, VAPID_PRIVATE_KEY: privateKey,
+      VAPID_CONTACT_EMAIL: subject, SSL_CERT_FILE: certificate },
+    stdio: ['pipe', 'pipe', 'inherit']
+  });
+  const exited = once(child, 'exit');
+  t.after(async () => { child.stdin.end(); await exited; });
+  const ready = await Promise.race([
+    once(child.stdout, 'data').then(([data]) => data.toString().trim()),
+    exited.then(() => { throw Error('Rust push service exited early'); })
+  ]);
+  const { dev, ino } = await fs.stat(share, { bigint: true });
+  const internal = (route, body) => fetch(new URL(route, ready.replace('Listening on ', '')), {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-airdrop-workspace': `${dev}:${ino}` },
+    body: JSON.stringify(body)
+  });
+  const recipient = createECDH('prime256v1');
+  const recipientKey = recipient.generateKeys();
+  const auth = randomBytes(16);
+  const subscription = { endpoint: origin + '/push', keys: { p256dh: recipientKey.toString('base64url'), auth: auth.toString('base64url') } };
+  assert.ok((await internal('/internal/subscriptions', { action: 'upsert', subscription })).ok);
+  const [{ generation }] = await (await internal('/internal/subscriptions', { action: 'list' })).json();
+  const payload = JSON.stringify({ body: 'Merhaba, dosyan hazır' });
+  const deliver = async expected => {
+    const response = await internal('/internal/push', { generation, payload });
+    assert.equal(response.status, expected, await response.text());
+  };
+  await deliver(200);
+
+  const [{ headers, method, path: endpointPath, body }] = requests;
+  assert.equal(method, 'POST');
+  assert.equal(endpointPath, '/push');
+  assert.equal(headers.ttl, '2419200');
+  assert.equal(headers['content-encoding'], 'aes128gcm');
+  const [, jwt, vapidKey] = /^vapid t=([^,]+), k=(.+)$/.exec(headers.authorization);
+  assert.equal(vapidKey, publicKey);
+  const [jwtHeader, claims, signature] = jwt.split('.');
+  const { aud, sub } = JSON.parse(Buffer.from(claims, 'base64url'));
+  assert.equal(aud, origin);
+  assert.equal(sub, subject);
+  const point = Buffer.from(publicKey, 'base64url');
+  const verification = createPublicKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256',
+    x: point.subarray(1, 33).toString('base64url'), y: point.subarray(33).toString('base64url') } });
+  assert.ok(verify('sha256', Buffer.from(jwtHeader + '.' + claims), {
+    key: verification, dsaEncoding: 'ieee-p1363'
+  }, Buffer.from(signature, 'base64url')));
+
+  const salt = body.subarray(0, 16);
+  const senderKey = body.subarray(21, 21 + body[20]);
+  const record = body.subarray(21 + senderKey.length);
+  const keyInfo = Buffer.concat([Buffer.from('WebPush: info\0'), recipientKey, senderKey]);
+  const ikm = hkdfSync('sha256', recipient.computeSecret(senderKey), auth, keyInfo, 32);
+  const key = hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16);
+  const nonce = hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0'), 12);
+  const decipher = createDecipheriv('aes-128-gcm', key, nonce);
+  decipher.setAuthTag(record.subarray(-16));
+  const decrypted = Buffer.concat([decipher.update(record.subarray(0, -16)), decipher.final()]);
+  const marker = decrypted.lastIndexOf(2);
+  assert.deepEqual(decrypted.subarray(0, marker), Buffer.from(payload));
+  assert.ok(decrypted.subarray(marker + 1).every(byte => byte === 0));
+
+  for (const [upstream, local] of [[404, 404], [410, 410], [503, 502]]) {
+    status = upstream;
+    await deliver(local);
+  }
+});
