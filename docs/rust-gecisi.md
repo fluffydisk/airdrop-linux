@@ -1,0 +1,29 @@
+# Rust geçişi
+
+Hedef, Airdrop Linux'un masaüstü uygulamasını, yerel servisini, web istemcisini, komut satırını ve dağıtım araçlarının proje kodunu Rust ile yeniden yazmak. İlk parça, mevcut paylaşım dizinini okuyup dosyaları güvenli biçimde yayımlayan `airdrop-workspace` kütüphanesi ve komut satırı aracı.
+
+## İlk parçayı çalıştırma
+
+Linux'ta, proje kökünden sabitlenmiş Rust araç zinciriyle derle ve geçici bir dizinde dene.
+
+```sh
+cargo build --locked
+demo_dir=$(mktemp -d)
+printf 'Merhaba\n' | target/debug/airdrop-workspace put "$demo_dir" not.txt
+target/debug/airdrop-workspace get "$demo_dir" not.txt
+cargo test --locked
+```
+
+Kütüphane mevcut paylaşım dizinindeki normal dosyaları okur. Dosya adlarını UTF-8 olarak alır ve mevcut `ad (1).uzantı` davranışını kullanır. Yükleme tamamlanınca dosyayı aynı dosya sistemi üzerinde tek bir bağlantı işlemiyle yayımlar. Dizin tanıtıcısını açık tutar, dosya okurken sembolik bağlantıları izlemez ve eşzamanlı yayınlarda mevcut dosyaların üzerine yazmaz. Geçici dosyalar için Linux'ta `/proc/self/fd` ve çıktı dosya sisteminde sabit bağlantı desteği gerekir. Bu çalışma alanı mevcut uygulama paketlerine henüz bağlanmadı.
+
+## Geçiş sırası
+
+| Bileşen | Rust'ta teslimat ve doğrulama |
+| --- | --- |
+| Yerel depolama ve servis | Dosya çekirdeğini HTTP uçlarına bağla. Mevcut API yanıtlarını ve disk yerleşimini karşılaştır. Ardından clipboard, arşiv, misafir paylaşımı, bildirim ve bağlantı yönetimini taşı. |
+| Cihazlar arası aktarım | Eşleştirme, açık kullanıcı onayı, şifreleme, iptal, aktarım geçmişi ve kesintiden sonra devam etme davranışını koru. Mevcut Rust Quick Share çekirdeğiyle paketlenmiş Linux uygulamasını S24+ üzerinde iki yönde doğrula. |
+| Apple AirDrop | Ayrı bir Rust aktarım sağlayıcısı olarak geliştir. Mevcut AirDrop test aracıyla önce AWDL keşfini ve iPad Air 5 uyumunu ölç. Desteklenen donanımda kullanıcı onayıyla çift yönlü aktarımı doğrula. |
+| Masaüstü ve web | Masaüstünde Rust uygulaması, tarayıcıda Rust/Wasm istemcisi oluştur. Dosya seçimi, yerel paylaşım, clipboard, bağlantı ve güncelleme akışlarını mevcut giriş noktalarıyla karşılaştır. Tarayıcıya özgü bağlantı kodu derleme sırasında üretilebilir. |
+| Röle ve dağıtım | Röle protokolünü, kurulum ve paketleme araçlarını taşı. İmzalı paket yükseltmesinde önceki uygulama verilerini, alım dizinini ve güncelleme kayıtlarını doğrula. |
+
+Mevcut sürüm, davranış karşılaştırması ve eski kurulumlardan yükseltme testleri için referans. Önce Rust bileşenleri kendi giriş noktalarında çalıştırılacak. Paketlerin varsayılan uygulaması, ilgili özellikler ve yükseltme sınandıktan sonra değiştirilecek.

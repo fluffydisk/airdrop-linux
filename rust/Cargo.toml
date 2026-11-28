@@ -1,0 +1,12 @@
+[package]
+name = "airdrop-workspace"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3.27.0"

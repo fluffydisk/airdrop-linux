@@ -11,6 +11,7 @@ seen-files.json
 # Dependencies
 node_modules/
 network/quickshare/target/
+/target/
 
 # Shared files themselves (not part of the app)
 AirdropShare/*
