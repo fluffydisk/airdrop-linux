@@ -4,12 +4,12 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use airdrop_workspace::Workspace;
+use airdrop_workspace::{Workspace, shared_path};
 use axum::body::Body;
 use axum::extract::{Path, State, rejection::PathRejection};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::put;
+use axum::routing::{get, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::json;
@@ -59,6 +59,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/files/{name}", put(upload))
             .route("/internal/explorer/{name}", put(upload))
             .route("/internal/explorer/{name}/{directory}", put(upload))
+            .route("/internal/folders", get(folders).post(folders))
+            .route("/internal/folders/{directory}", get(folders).post(folders))
             .with_state(state),
     )
     .await?;
@@ -72,23 +74,8 @@ async fn upload(
     uri: Uri,
     body: Body,
 ) -> Response {
-    // Accept only the actual loopback authority to prevent DNS rebinding.
-    if headers
-        .get(header::HOST)
-        .is_none_or(|host| host != state.authority.as_str())
-        || headers
-            .get_all(header::ORIGIN)
-            .iter()
-            .any(|origin| origin != state.origin.as_str())
-    {
-        return problem(StatusCode::FORBIDDEN, "Origin not allowed");
-    }
-    if uri.path().starts_with("/internal/")
-        && headers
-            .get("x-airdrop-workspace")
-            .is_none_or(|directory| directory != state.directory_identity.as_str())
-    {
-        return problem(StatusCode::SERVICE_UNAVAILABLE, "File workspace differs");
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
     }
     let Ok(Path(mut parameters)) = path else {
         return problem(StatusCode::BAD_REQUEST, "Invalid file name");
@@ -156,6 +143,99 @@ async fn upload(
         }
         Ok(Err(error)) if error.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error()) => {
             problem(StatusCode::INSUFFICIENT_STORAGE, "File operation failed")
+        }
+        _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
+    }
+}
+
+fn reject_request(state: &Server, headers: &HeaderMap, uri: &Uri) -> Option<Response> {
+    // Accept only the actual loopback authority to prevent DNS rebinding.
+    if headers
+        .get(header::HOST)
+        .is_none_or(|host| host != state.authority.as_str())
+        || headers
+            .get_all(header::ORIGIN)
+            .iter()
+            .any(|origin| origin != state.origin.as_str())
+    {
+        return Some(problem(StatusCode::FORBIDDEN, "Origin not allowed"));
+    }
+    if uri.path().starts_with("/internal/")
+        && headers
+            .get("x-airdrop-workspace")
+            .is_none_or(|directory| directory != state.directory_identity.as_str())
+    {
+        return Some(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "File workspace differs",
+        ));
+    }
+    None
+}
+
+#[derive(serde::Deserialize)]
+struct FolderRequest {
+    name: String,
+}
+
+async fn folders(
+    State(state): State<Arc<Server>>,
+    path: Result<Path<HashMap<String, String>>, PathRejection>,
+    headers: HeaderMap,
+    uri: Uri,
+    method: Method,
+    body: Body,
+) -> Response {
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
+    }
+    let Ok(Path(mut parameters)) = path else {
+        return problem(StatusCode::BAD_REQUEST, "Invalid shared folder");
+    };
+    let relative = parameters.remove("directory").unwrap_or_default();
+    let name = if method == Method::POST {
+        let Ok(bytes) = axum::body::to_bytes(body, 4096).await else {
+            return problem(StatusCode::BAD_REQUEST, "Invalid folder name");
+        };
+        let Ok(request) = serde_json::from_slice::<FolderRequest>(&bytes) else {
+            return problem(StatusCode::BAD_REQUEST, "Invalid folder name");
+        };
+        Some(request.name)
+    } else {
+        None
+    };
+    match tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let child;
+        let directory = if relative.is_empty() {
+            &state.workspace
+        } else {
+            child = state.workspace.subdirectory(&relative)?;
+            &child
+        };
+        if let Some(name) = name {
+            let name = directory.create_directory(&name)?;
+            Ok((
+                StatusCode::CREATED,
+                json!({ "path": shared_path(&relative, &name), "name": name }),
+            ))
+        } else {
+            Ok((
+                StatusCode::OK,
+                json!({ "entries": directory.list(&relative)? }),
+            ))
+        }
+    })
+    .await
+    {
+        Ok(Ok((status, result))) => (status, Json(result)).into_response(),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            problem(StatusCode::NOT_FOUND, "Shared folder not found")
+        }
+        Ok(Err(error))
+            if error.kind() == io::ErrorKind::InvalidInput
+                || matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::NOTDIR.raw_os_error() || code == rustix::io::Errno::LOOP.raw_os_error()) =>
+        {
+            problem(StatusCode::BAD_REQUEST, "Invalid shared folder or name")
         }
         _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
     }

@@ -137,3 +137,69 @@ test('sending an existing file back to its own folder does not create a duplicat
  const {root}=await fixture(t);await fs.writeFile(path.join(root,'same.txt'),'same');
  const results=await require('../lib/transfer').sendFiles(root,[path.join(root,'same.txt')]);assert.equal(results[0].unchanged,true);assert.deepEqual(await fs.readdir(root),['same.txt']);
 });
+
+test('Rust-backed explorer lists and creates nested folders through the gateway', {
+  skip: !process.env.AIRDROP_TEST_RUST_HTTP,
+  timeout: 10000
+}, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const { createGateway } = require('../lib/gateway');
+  const { root, temp } = await fixture(t);
+  const child = spawn(process.env.AIRDROP_TEST_RUST_HTTP, [root, '0'], {
+    stdio: ['ignore', 'pipe', 'inherit']
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exit = once(child, 'exit');
+      child.kill();
+      await exit;
+    }
+  });
+  const ready = await Promise.race([
+    once(child.stdout, 'data').then(([data]) => data.toString().trim()),
+    once(child, 'exit').then(([code]) => { throw Error('Rust HTTP service exited: ' + code); })
+  ]);
+  const port = new URL(ready.replace('Listening on ', '')).port;
+  const service = createServer({ watchDir: root, stateDir: path.join(temp, 'state'), rustUploadPort: port, watch: false });
+  const gateway = createGateway({ api: service.app, uiDir: temp }).listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(async () => {
+    service.close();
+    gateway.closeAllConnections();
+    await new Promise(resolve => gateway.close(resolve));
+  });
+  const base = 'http://127.0.0.1:' + gateway.address().port + '/push/explorer';
+  const mkdir = (directory, name) => fetch(base + '/directories', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ directory, name })
+  });
+  const list = directory => fetch(base + '/?' + new URLSearchParams({ directory }));
+  for (const [directory, name, expected] of [
+    ['', 'Belgeler', 'Belgeler'],
+    ['Belgeler', 'İç', 'İç'],
+    ['Belgeler', 'İç', 'İç (1)']
+  ]) {
+    const result = await mkdir(directory, name);
+    assert.equal(result.status, 201);
+    assert.deepEqual(await result.json(), { name: expected, path: directory ? directory + '/' + expected : expected });
+  }
+  await fs.writeFile(path.join(root, 'Belgeler', 'A.txt'), 'abc');
+  await fs.writeFile(path.join(root, 'Belgeler', '.hidden'), 'hidden');
+  await fs.symlink(temp, path.join(root, 'Belgeler', 'outside'));
+  const files = await (await list('Belgeler')).json();
+  const reference = await explorer.list(root, 'Belgeler');
+  assert.deepEqual(files.entries.map(({ modified, ...entry }) => {
+    assert.ok(Number.isFinite(modified));
+    return entry;
+  }), reference.map(({ modified, ...entry }) => entry));
+  assert.equal((await list('missing')).status, 404);
+  assert.equal((await list('Belgeler/outside')).status, 400);
+  assert.equal((await mkdir('Belgeler/outside', 'blocked')).status, 400);
+  assert.equal((await mkdir('Belgeler', '..')).status, 400);
+  assert.equal((await list('Belgeler/İç')).status, 200);
+  const response = await fetch(base + '/file?' + new URLSearchParams({ directory: 'Belgeler/İç', name: 'not.txt' }), {
+    method: 'PUT', body: 'merhaba'
+  });
+  assert.deepEqual(await response.json(), { name: 'not.txt', size: 7, directory: 'Belgeler/İç' });
+});

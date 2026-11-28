@@ -13,6 +13,16 @@ pub struct StoredFile {
     pub size: u64,
 }
 
+#[derive(serde::Serialize)]
+pub struct Entry {
+    pub name: String,
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub size: u64,
+    pub modified: f64,
+}
+
 pub struct Workspace {
     directory: File,
 }
@@ -61,6 +71,60 @@ impl Workspace {
             ));
         }
         Ok(workspace)
+    }
+
+    pub fn list(&self, relative: &str) -> io::Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(self.descriptor_path())? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if validate_name(&name).is_err() {
+                continue;
+            }
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let kind = if metadata.is_dir() {
+                "directory"
+            } else if metadata.is_file() {
+                "file"
+            } else {
+                continue;
+            };
+            entries.push(Entry {
+                path: shared_path(relative, &name),
+                name,
+                kind,
+                size: metadata.len(),
+                modified: metadata.mtime() as f64 * 1000.0
+                    + metadata.mtime_nsec() as f64 / 1_000_000.0,
+            });
+        }
+        Ok(entries)
+    }
+
+    pub fn create_directory(&self, name: &str) -> io::Result<String> {
+        validate_name(name)?;
+        for count in 0..=u32::MAX {
+            let candidate = numbered_name(name, count);
+            match fs::mkdirat(
+                &self.directory,
+                candidate.as_str(),
+                Mode::RUSR | Mode::WUSR | Mode::XUSR,
+            ) {
+                Ok(()) => return Ok(candidate),
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no available folder name",
+        ))
     }
 
     fn descriptor_path(&self) -> PathBuf {
@@ -162,5 +226,13 @@ fn numbered_name(name: &str, count: u32) -> String {
     match name.rsplit_once('.') {
         Some((stem, extension)) => format!("{stem} ({count}).{extension}"),
         None => format!("{name} ({count})"),
+    }
+}
+
+pub fn shared_path(relative: &str, name: &str) -> String {
+    if relative.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{relative}/{name}")
     }
 }
