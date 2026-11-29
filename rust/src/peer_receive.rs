@@ -3,8 +3,9 @@ use std::fs::{File, Permissions};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{self as sys, AtFlags};
+use rustix::fs::{self as sys, AtFlags, FlockOperation, Mode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -16,6 +17,13 @@ const CHUNK: u64 = 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum Request {
+    Offer {
+        directory: PathBuf,
+        id: String,
+        peer: String,
+        files: Vec<OfferedFile>,
+        approved: bool,
+    },
     Status {
         directory: PathBuf,
         id: String,
@@ -37,6 +45,13 @@ pub enum Request {
         stage: PathBuf,
         inbox: PathBuf,
     },
+}
+
+#[derive(Deserialize)]
+pub struct OfferedFile {
+    name: String,
+    size: u64,
+    hash: String,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +141,13 @@ fn problem(status: u16, message: &str) -> PeerError {
 
 pub fn execute(request: Request) -> Value {
     let result = match request {
+        Request::Offer {
+            directory,
+            id,
+            peer,
+            files,
+            approved,
+        } => offer(&directory, id, peer, files, approved),
         Request::Status {
             directory,
             id,
@@ -180,9 +202,12 @@ fn load(directory: &Path, id: &str, peer: &str) -> Result<(Workspace, Transfer)>
     if !directory.is_absolute() || !valid_id(id) {
         return Err(problem(400, "Invalid transfer"));
     }
-    let transfer = Workspace::open(directory)
-        .and_then(|root| root.subdirectory(id))
-        .map_err(unavailable)?;
+    let root = Workspace::open(directory).map_err(unavailable)?;
+    load_from(&root, id, peer)
+}
+
+fn load_from(root: &Workspace, id: &str, peer: &str) -> Result<(Workspace, Transfer)> {
+    let transfer = root.subdirectory(id).map_err(unavailable)?;
     let data = read_journal(&transfer, id)?;
     if data.peer != peer {
         return Err(problem(403, "Transfer belongs to another device"));
@@ -193,9 +218,99 @@ fn load(directory: &Path, id: &str, peer: &str) -> Result<(Workspace, Transfer)>
     Ok((transfer, data))
 }
 
+fn offer(
+    directory: &Path,
+    id: String,
+    peer: String,
+    files: Vec<OfferedFile>,
+    approved: bool,
+) -> Result<Value> {
+    if !directory.is_absolute() || !valid_id(&id) {
+        return Err(problem(400, "Invalid transfer"));
+    }
+    if files.is_empty() || files.len() > 1000 {
+        return Err(problem(400, "Choose 1–1000 files"));
+    }
+    let mut total = 0u64;
+    for file in &files {
+        if validate_name(&file.name).is_err() || !valid_hex(&file.hash, 64) {
+            return Err(problem(400, "Invalid file metadata"));
+        }
+        total = total.saturating_add(file.size);
+    }
+    if total > MAX_PEER_TRANSFER_BYTES {
+        return Err(problem(413, "A transfer must be at most 64 GiB"));
+    }
+    let root = Workspace::open(directory).map_err(unavailable)?;
+    if approved {
+        sys::flock(&root.directory, FlockOperation::LockExclusive).map_err(io::Error::from)?;
+    }
+    match load_from(&root, &id, &peer) {
+        Ok((directory, existing)) => {
+            let unchanged = existing.files.len() == files.len()
+                && existing.files.iter().zip(&files).all(|(old, new)| {
+                    old.name == new.name && old.size == new.size && old.hash == new.hash
+                });
+            if !unchanged {
+                return Err(problem(409, "Transfer contents changed"));
+            }
+            return status(&directory, existing);
+        }
+        Err(error) if error.status == 404 => {}
+        Err(error) => return Err(error),
+    }
+    let count = std::fs::read_dir(root.descriptor_path())?
+        .take(100)
+        .try_fold(0, |count, entry| entry.map(|_| count + 1))?;
+    if count >= 100 {
+        return Err(problem(
+            429,
+            "Transfer history is full. Clear old transfers in Settings.",
+        ));
+    }
+    if !approved {
+        return Ok(Value::Null);
+    }
+    match sys::mkdirat(&root.directory, &id, Mode::RWXU) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(error) => return Err(io::Error::from(error).into()),
+    }
+    let directory = root.subdirectory(&id)?;
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_millis() as u64;
+    let transfer = Transfer {
+        id,
+        peer,
+        status: "receiving".to_owned(),
+        files: files
+            .into_iter()
+            .map(|file| IncomingFile {
+                name: file.name,
+                size: file.size,
+                hash: file.hash,
+                chunks: BTreeMap::new(),
+                stored: None,
+                reserved: None,
+                reservation_identity: None,
+                fields: Map::new(),
+            })
+            .collect(),
+        fields: Map::from_iter([("created".to_owned(), json!(created))]),
+    };
+    save(&directory, &transfer)?;
+    root.directory.sync_all()?;
+    status(&directory, transfer)
+}
+
 fn valid_id(id: &str) -> bool {
-    id.len() == 32
-        && id
+    valid_hex(id, 32)
+}
+
+fn valid_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }

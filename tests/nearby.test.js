@@ -132,6 +132,13 @@ test('chunk tampering, wrong peer, invalid metadata, disk full, concurrent write
   const data = Buffer.from([0, 10, 255]);
   const id = '1'.repeat(32), files = [{ name: 'x', size: data.length, hash: hash(data) }];
   await b.store.create(id, a.id, files, async () => true);
+  const firstJournal = await fs.readFile(path.join(b.store.location(id), 'state.json'));
+  const unexpectedApproval = () => assert.fail('An existing transfer should not prompt for approval');
+  assert.deepEqual(await b.store.create(id, a.id, files, unexpectedApproval), {
+    id, status: 'receiving', files: [{ name: 'x', size: data.length, stored: null, chunks: [] }]
+  });
+  await assert.rejects(b.store.create(id, a.id, [{ ...files[0], name: 'other' }], unexpectedApproval), { status: 409 });
+  assert.deepEqual(await fs.readFile(path.join(b.store.location(id), 'state.json')), firstJournal);
   await assert.rejects(b.store.chunk(id, a.id, 0, 0, Buffer.from('bad'), files[0].hash), /integrity/);
   await assert.rejects(b.store.read(id, 'other'), /another device/);
   await assert.rejects(b.store.finish(id, a.id, 0), /Missing chunk/);
