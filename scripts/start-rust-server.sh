@@ -2,4 +2,4 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 cargo build --locked --bin airdrop-http --target-dir target
-exec "$PWD/target/debug/airdrop-http" --server
+exec "$PWD/target/debug/airdrop-http" --server "$@"

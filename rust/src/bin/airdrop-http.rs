@@ -27,6 +27,8 @@ use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
 mod public_api;
 #[path = "airdrop-http/public_explorer.rs"]
 mod public_explorer;
+#[path = "airdrop-http/source_runtime.rs"]
+mod source_runtime;
 
 struct Server {
     workspace: Arc<Workspace>,
@@ -47,31 +49,30 @@ struct Server {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "Usage: airdrop-http --server [--parent-pipe] | DIRECTORY [PORT] [--managed [PUSH_STATE_DIR]]";
+    let usage = "Usage: airdrop-http --server [--with-dufs] [--parent-pipe] | DIRECTORY [PORT] [--managed [PUSH_STATE_DIR]]";
     let first = args.next().ok_or(usage)?;
     if first == "--help" && args.len() == 0 {
         println!("{usage}");
         return Ok(());
     }
     let source = first == "--server";
-    let parent_pipe = if source {
-        match args.next() {
-            Some(flag) if flag == "--parent-pipe" => true,
-            None => false,
-            _ => return Err(usage.into()),
+    let mut parent_pipe = false;
+    let mut with_dufs = false;
+    if source {
+        for flag in args.by_ref() {
+            match flag.to_str() {
+                Some("--parent-pipe") if !parent_pipe => parent_pipe = true,
+                Some("--with-dufs") if !with_dufs => with_dufs = true,
+                _ => return Err(usage.into()),
+            }
         }
-    } else {
-        false
-    };
+    }
     let settings = if source {
         config::Settings::load()?
     } else {
         config::Settings::default()
     };
     let (directory, port, managed, push_state_dir, maintenance_root, ui_root) = if source {
-        if args.len() != 0 {
-            return Err(usage.into());
-        }
         let root = settings.root()?;
         let directory = settings
             .path("WATCH_DIR")
@@ -186,28 +187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         notification_task: watcher.as_ref().map(tokio::task::JoinHandle::abort_handle),
     });
     if source {
-        let proxy = file_server_proxy(&settings, listener.local_addr()?.port())?;
-        let shutdown = if parent_pipe {
-            Some(parent_shutdown()?)
-        } else {
-            None
-        };
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        println!(
-            "Airdrop API listening on localhost:{}",
-            listener.local_addr()?.port()
-        );
-        axum::serve(listener, gateway_router(state, proxy))
-            .with_graceful_shutdown(async move {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = terminate.recv() => {}
-                    _ = wait_for_parent(shutdown) => {}
-                }
-                stop_watcher(watcher).await;
-            })
-            .await?;
+        source_runtime::serve(listener, state, &settings, with_dufs, parent_pipe, watcher).await?;
         return Ok(());
     }
     let shutdown = if managed {
@@ -248,29 +228,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     private_server.await?;
     Ok(())
-}
-
-fn file_server_proxy(
-    settings: &config::Settings,
-    public_port: u16,
-) -> Result<gateway::Gateway, Box<dyn std::error::Error>> {
-    let port = settings
-        .text("AIRDROP_FILE_PORT")
-        .as_deref()
-        .unwrap_or("5000")
-        .parse()?;
-    if port == 0 || port == public_port {
-        return Err(
-            "The file server port must be nonzero and differ from the Rust listener ports".into(),
-        );
-    }
-    Ok(gateway::Gateway::new(port))
-}
-
-fn gateway_router(state: Arc<Server>, proxy: gateway::Gateway) -> Router {
-    Router::new()
-        .fallback(public_request)
-        .with_state((state, Arc::new(proxy)))
 }
 
 async fn stop_watcher(watcher: Option<tokio::task::JoinHandle<()>>) {

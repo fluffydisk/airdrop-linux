@@ -490,3 +490,91 @@ test('managed Rust gateway serves the core API, UI, legacy URLs and Web Push', {
     await fs.unlink(path.join(root, 'state', 'update-lock.json'));
   }
 });
+
+test('Rust source server owns dufs startup, normal shutdown and failure handling', {
+  skip: !process.env.AIRDROP_TEST_RUST_HTTP,
+  timeout: 15000
+}, async t => {
+  const { spawn, spawnSync } = require('node:child_process');
+  const { once } = require('node:events');
+  const { createInterface } = require('node:readline');
+  const { generateVAPIDKeys } = require('web-push');
+  if (spawnSync('dufs', ['--version'], { stdio: 'ignore' }).status !== 0) {
+    return t.skip('dufs is not installed');
+  }
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airdrop-source-runtime-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const share = path.join(root, 'files');
+  const pidFile = path.join(root, 'dufs.pid');
+  const launcher = path.join(root, 'record-dufs');
+  await fs.writeFile(launcher, '#!/bin/sh\nprintf "%s" "$$" > "$AIRDROP_TEST_DUFS_PID"\nexec dufs "$@"\n', { mode: 0o700 });
+
+  const reserve = http.createServer().listen(0, '127.0.0.1');
+  await once(reserve, 'listening');
+  const filePort = reserve.address().port;
+  await new Promise(resolve => reserve.close(resolve));
+  const { publicKey, privateKey } = generateVAPIDKeys();
+  const env = { ...process.env, AIRDROP_HOME: root, WATCH_DIR: share, PORT: '0',
+    AIRDROP_ENV_FILE: path.join(root, 'server.env'), AIRDROP_STATE_DIR: path.join(root, 'state/push'),
+    AIRDROP_DUFS_BIN: launcher, AIRDROP_FILE_PORT: String(filePort), AIRDROP_TEST_DUFS_PID: pidFile,
+    VAPID_PUBLIC_KEY: publicKey, VAPID_PRIVATE_KEY: privateKey };
+  const launch = () => {
+    const child = spawn(process.env.AIRDROP_TEST_RUST_HTTP, ['--server', '--with-dufs'], {
+      env, stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const exited = once(child, 'close');
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill();
+        await exited;
+      }
+    });
+    const port = (async () => {
+      for await (const line of createInterface({ input: child.stdout })) {
+        const match = /^Airdrop API listening on localhost:(\d+)$/.exec(line);
+        if (match) return Number(match[1]);
+      }
+      await exited;
+      throw Error('Rust source server did not become ready. ' + stderr);
+    })();
+    port.catch(() => {});
+    return { child, exited, port, stderr: () => stderr };
+  };
+  const walk = port => `http://127.0.0.1:${port}`;
+  const first = launch();
+  const gateway = walk(await first.port);
+  const direct = walk(filePort);
+  const payload = 'Rust and dufs';
+  const uploaded = await fetch(gateway + '/test.txt', { method: 'PUT', body: payload });
+  assert.equal(uploaded.status, 201);
+  await uploaded.arrayBuffer();
+  assert.equal(await (await fetch(direct + '/test.txt')).text(), payload);
+  assert.equal((await fetch(gateway + '/push/health')).status, 200);
+  first.child.kill('SIGTERM');
+  assert.deepEqual(await first.exited, [0, null]);
+  await assert.rejects(fetch(gateway + '/push/health'));
+  await assert.rejects(fetch(direct + '/test.txt'));
+
+  const second = launch();
+  const restarted = walk(await second.port);
+  assert.equal(await (await fetch(restarted + '/test.txt')).text(), payload);
+  const ownedPid = Number(await fs.readFile(pidFile, 'utf8'));
+  assert.ok(Number.isSafeInteger(ownedPid) && ownedPid > 1);
+  process.kill(ownedPid, 'SIGTERM');
+  assert.deepEqual(await second.exited, [1, null]);
+  assert.match(second.stderr(), /dufs stopped unexpectedly/);
+  await assert.rejects(fetch(restarted + '/push/health'));
+
+  const held = http.createServer((req, res) => res.end('other service')).listen(filePort, '127.0.0.1');
+  await once(held, 'listening');
+  t.after(async () => {
+    held.closeAllConnections();
+    await new Promise(resolve => held.close(resolve));
+  });
+  const blocked = launch();
+  assert.deepEqual(await blocked.exited, [1, null]);
+  assert.match(blocked.stderr(), /Port \d+ is already in use/);
+  assert.equal(await (await fetch(direct)).text(), 'other service');
+});
