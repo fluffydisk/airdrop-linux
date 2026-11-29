@@ -308,6 +308,25 @@ impl Workspace {
         Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
     }
 
+    pub fn check_path(&self, path: &Path) -> io::Result<()> {
+        let opened = fs::fstat(&self.directory)?;
+        let current = fs::statat(fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW)?;
+        if !same_file(&opened, &current) {
+            return Err(io::Error::other("share directory changed"));
+        }
+        Ok(())
+    }
+
+    pub fn check_access(&self) -> io::Result<()> {
+        fs::accessat(
+            &self.directory,
+            ".",
+            fs::Access::READ_OK | fs::Access::WRITE_OK | fs::Access::EXEC_OK,
+            AtFlags::empty(),
+        )?;
+        Ok(())
+    }
+
     pub fn open_file(&self, name: &str) -> io::Result<File> {
         validate_name(name)?;
         self.open_regular_file(name)

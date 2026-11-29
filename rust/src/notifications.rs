@@ -92,7 +92,6 @@ pub fn start(
     store: Arc<Mutex<subscriptions::Store>>,
     sender: push::Sender,
 ) -> io::Result<JoinHandle<()>> {
-    let identity = workspace.directory_identity()?;
     // Baseline before serving requests so startup never announces existing files.
     let tracker = Tracker {
         seen: snapshot::scan(&workspace)?,
@@ -115,16 +114,10 @@ pub fn start(
             };
             let workspace = Arc::clone(&workspace);
             let directory = directory.clone();
-            let identity = identity.clone();
             let scan = spawn_blocking(move || {
-                let result = Workspace::open(&directory)
-                    .and_then(|dir| dir.directory_identity())
-                    .and_then(|current| {
-                        if current != identity {
-                            return Err(io::Error::other("share directory changed"));
-                        }
-                        tracker.update(&workspace, Instant::now())
-                    });
+                let result = workspace
+                    .check_path(&directory)
+                    .and_then(|()| tracker.update(&workspace, Instant::now()));
                 (tracker, result)
             })
             .await;

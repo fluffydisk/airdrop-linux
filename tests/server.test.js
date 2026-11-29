@@ -236,10 +236,21 @@ test('managed Rust watcher delivers stable files over HTTPS and expires only sta
     })(),
     exited.then(() => { throw Error('Managed gateway exited early'); })
   ]);
-  const register = subscription => fetch(`http://127.0.0.1:${port}/push/subscribe`, {
+  const api = `http://127.0.0.1:${port}/push`;
+  const register = subscription => fetch(api + '/subscribe', {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify(subscription)
   });
+  const checkHealth = async (status, share) => {
+    const health = await fetch(api + '/health');
+    assert.equal(health.status, status);
+    assert.deepEqual(await health.json(), { push: true, share });
+    assert.equal(health.headers.get('cache-control'), 'no-store');
+  };
+  await checkHealth(200, true);
+  const publicKeyResponse = await fetch(api + '/vapid-public-key');
+  assert.equal(publicKeyResponse.status, 200);
+  assert.equal(await publicKeyResponse.text(), publicKey);
   const seenFile = path.join(root, 'seen-files.json');
   assert.deepEqual(Object.keys(JSON.parse(await fs.readFile(seenFile, 'utf8'))), ['Belgeler/mevcut.txt']);
   assert.equal((await register({ endpoint: 'http://example.com' })).status, 400);
@@ -300,4 +311,19 @@ test('managed Rust watcher delivers stable files over HTTPS and expires only sta
 
   assert.deepEqual(JSON.parse(await fs.readFile(storeFile, 'utf8')), [renewed, subscription('temporary'), subscription('success')]);
   assert.equal((await fs.stat(storeFile)).mode & 0o777, 0o600);
+
+  const movedShare = path.join(root, 'moved-share');
+  await fs.rename(share, movedShare);
+  try {
+    await checkHealth(503, false);
+    await fs.mkdir(share);
+    await checkHealth(503, false);
+    await fs.rmdir(share);
+    await fs.symlink(movedShare, share);
+    await checkHealth(503, false);
+  } finally {
+    await fs.rm(share, { recursive: true, force: true });
+    await fs.rename(movedShare, share);
+  }
+  await checkHealth(200, true);
 });

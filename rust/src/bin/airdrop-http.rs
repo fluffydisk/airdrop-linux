@@ -24,6 +24,7 @@ use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
 
 struct Server {
     workspace: Arc<Workspace>,
+    workspace_path: PathBuf,
     authority: String,
     directory_identity: String,
     origin: String,
@@ -32,6 +33,8 @@ struct Server {
     maintenance_root: Option<PathBuf>,
     trash_lock: std::sync::Mutex<()>,
     subscriptions: Option<Arc<std::sync::Mutex<subscriptions::Store>>>,
+    vapid_public_key: Option<String>,
+    notification_task: Option<tokio::task::AbortHandle>,
 }
 
 #[tokio::main]
@@ -74,14 +77,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok()
                 .filter(|value| !value.is_empty()),
         ) {
-            (Some(public), Some(private)) => Some(push::Sender::new(
-                &public,
-                &private,
-                std::env::var("VAPID_CONTACT_EMAIL")
-                    .ok()
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| "mailto:example@example.com".into()),
-            )?),
+            (Some(public), Some(private)) => {
+                let sender = push::Sender::new(
+                    &public,
+                    &private,
+                    std::env::var("VAPID_CONTACT_EMAIL")
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| "mailto:example@example.com".into()),
+                )?;
+                Some((public, sender))
+            }
             (None, None) => None,
             _ => return Err("Both VAPID keys are required".into()),
         }
@@ -92,19 +98,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workspace = Arc::new(Workspace::open(&directory)?);
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
-    let watcher = match (push, &subscriptions, push_state_dir) {
-        (Some(sender), Some(store), Some(path)) => Some(notifications::start(
-            directory,
-            Arc::clone(&workspace),
-            Workspace::open(&path)?,
-            Arc::clone(store),
-            sender,
-        )?),
-        _ => None,
+    let (vapid_public_key, watcher) = match (push, &subscriptions, push_state_dir) {
+        (Some((public, sender)), Some(store), Some(path)) => (
+            Some(public),
+            Some(notifications::start(
+                directory.clone(),
+                Arc::clone(&workspace),
+                Workspace::open(&path)?,
+                Arc::clone(store),
+                sender,
+            )?),
+        ),
+        _ => (None, None),
     };
     let state = Arc::new(Server {
         directory_identity: workspace.directory_identity()?,
         workspace,
+        workspace_path: directory,
         origin: format!("http://{authority}"),
         authority,
         file_operations: Arc::new(Semaphore::new(8)),
@@ -114,6 +124,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(PathBuf::from),
         trash_lock: std::sync::Mutex::new(()),
         subscriptions,
+        vapid_public_key,
+        notification_task: watcher.as_ref().map(tokio::task::JoinHandle::abort_handle),
     });
     let shutdown = if managed {
         let (closed, shutdown) = tokio::sync::oneshot::channel();
@@ -132,6 +144,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(
         listener,
         Router::new()
+            .route("/health", get(health))
+            .route("/vapid-public-key", get(vapid_public_key_response))
             .route("/files/{name}", put(upload))
             .route("/internal/files/{name}", put(upload))
             .route("/internal/explorer/{name}", put(upload))
@@ -165,6 +179,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await?;
     Ok(())
+}
+
+async fn health(State(state): State<Arc<Server>>, headers: HeaderMap, uri: Uri) -> Response {
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
+    }
+    let push = state
+        .notification_task
+        .as_ref()
+        .is_some_and(|task| !task.is_finished());
+    let push_expected = state.vapid_public_key.is_some();
+    let share = tokio::task::spawn_blocking(move || {
+        state.workspace.check_path(&state.workspace_path)?;
+        state.workspace.check_access()
+    })
+    .await
+    .is_ok_and(|result| result.is_ok());
+    let status = if share && (!push_expected || push) {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "push": push, "share": share })),
+    )
+        .into_response()
+}
+
+async fn vapid_public_key_response(
+    State(state): State<Arc<Server>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Some(response) = reject_request(&state, &headers, &uri) {
+        return response;
+    }
+    (
+        [(header::CACHE_CONTROL, "no-cache")],
+        state.vapid_public_key.clone().unwrap_or_default(),
+    )
+        .into_response()
 }
 
 async fn run_file_operation<T: Send + 'static>(
