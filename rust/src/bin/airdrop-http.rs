@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use airdrop_workspace::{
     Workspace, archive, clipboard, notifications, push, shared_path, subscriptions, trash,
@@ -25,6 +27,7 @@ struct Server {
     directory_identity: String,
     origin: String,
     file_operations: Arc<Semaphore>,
+    download_tickets: Mutex<HashMap<String, DownloadTicket>>,
     trash_lock: std::sync::Mutex<()>,
     subscriptions: Option<Arc<std::sync::Mutex<subscriptions::Store>>>,
 }
@@ -103,6 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         origin: format!("http://{authority}"),
         authority,
         file_operations: Arc::new(Semaphore::new(8)),
+        download_tickets: Mutex::new(HashMap::new()),
         trash_lock: std::sync::Mutex::new(()),
         subscriptions,
     });
@@ -242,10 +246,57 @@ async fn upload(
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DownloadRequest {
-    paths: Vec<String>,
+    paths: Option<Vec<String>>,
     #[serde(default)]
     validate_only: bool,
+    #[serde(default)]
+    create_ticket: bool,
+    ticket: Option<String>,
     archive_name: Option<String>,
+}
+
+struct DownloadTicket {
+    paths: Vec<String>,
+    expires: Instant,
+}
+
+fn issue_download_ticket(state: &Server, paths: Vec<String>) -> Response {
+    let Ok(mut tickets) = state.download_tickets.lock() else {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Download ticket unavailable",
+        );
+    };
+    let now = Instant::now();
+    tickets.retain(|_, ticket| ticket.expires > now);
+    if tickets.len() >= 100 {
+        return problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many pending downloads. Try again shortly.",
+        );
+    }
+    let mut bytes = [0; 24];
+    if getrandom::fill(&mut bytes).is_err() {
+        return problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Download ticket unavailable",
+        );
+    }
+    let mut ticket = String::with_capacity(48);
+    for byte in bytes {
+        write!(&mut ticket, "{byte:02x}").expect("formatting a string cannot fail");
+    }
+    let std::collections::hash_map::Entry::Vacant(slot) = tickets.entry(ticket.clone()) else {
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Download ticket unavailable",
+        );
+    };
+    slot.insert(DownloadTicket {
+        paths,
+        expires: now + Duration::from_secs(120),
+    });
+    Json(json!({ "ok": true, "ticket": ticket })).into_response()
 }
 
 async fn download(
@@ -269,6 +320,8 @@ async fn download(
     let DownloadRequest {
         paths,
         validate_only,
+        create_ticket,
+        ticket,
         archive_name,
     } = request;
     if archive_name
@@ -278,9 +331,32 @@ async fn download(
         return problem(StatusCode::BAD_REQUEST, "Invalid archive name");
     }
     let root_files_only = archive_name.is_some();
+    let paths = match (paths, ticket) {
+        (Some(paths), None) if !create_ticket || (validate_only && !root_files_only) => paths,
+        (None, Some(id)) if !root_files_only && !validate_only && !create_ticket => {
+            let Ok(mut tickets) = state.download_tickets.lock() else {
+                return problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Download ticket unavailable",
+                );
+            };
+            match tickets.remove(&id) {
+                Some(ticket) if ticket.expires > Instant::now() => ticket.paths,
+                _ => {
+                    return problem(
+                        StatusCode::GONE,
+                        "This download expired. Select Download again.",
+                    );
+                }
+            }
+        }
+        _ => return problem(StatusCode::BAD_REQUEST, "Invalid download selection"),
+    };
+    let workspace = Arc::clone(&state.workspace);
+    let ticket_paths = create_ticket.then(|| paths.clone());
     let result = tokio::task::spawn_blocking(move || {
         if !root_files_only {
-            return archive::collect(&state.workspace, &paths);
+            return archive::collect(&workspace, &paths);
         }
         let mut seen = std::collections::HashSet::new();
         if paths.is_empty() || paths.len() > 1000 || !paths.iter().all(|name| seen.insert(name)) {
@@ -289,7 +365,7 @@ async fn download(
         paths
             .into_iter()
             .map(|name| {
-                let file = state.workspace.open_file(&name)?;
+                let file = workspace.open_file(&name)?;
                 Ok(archive::ArchiveEntry {
                     name,
                     file: Some(file),
@@ -313,6 +389,9 @@ async fn download(
         }
         _ => return problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
     };
+    if let Some(paths) = ticket_paths {
+        return issue_download_ticket(&state, paths);
+    }
     if validate_only {
         return Json(json!({ "ok": true })).into_response();
     }

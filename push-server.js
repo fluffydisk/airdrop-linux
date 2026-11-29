@@ -44,7 +44,7 @@ async function registerRustSubscription(root, port, subscription) {
   }
 }
 
-async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, download = false, method = req.method, onValidated } = {}) {
+async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, download = false, method = req.method } = {}) {
   const identity = await workspaceIdentity(root);
   if (req.aborted || res.destroyed) return;
 
@@ -60,11 +60,6 @@ async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEn
       path: upstreamPath, headers
   }, incoming => {
     incoming.on('error', error => res.destroy(error));
-    if (onValidated && incoming.statusCode === 200) {
-      incoming.on('end', () => { if (!res.destroyed) onValidated(); });
-      incoming.resume();
-      return;
-    }
     if (download && incoming.headers['content-disposition']) {
       res.set('Content-Disposition', incoming.headers['content-disposition']);
     }
@@ -117,9 +112,9 @@ function forwardRustFolders(req, res, root, port, directory, name) {
   return forwardRust(req, res, root, port, route, { payload });
 }
 
-function forwardRustDownload(req, res, root, port, selection, onValidated) {
+function forwardRustDownload(req, res, root, port, selection) {
   const payload = Buffer.from(JSON.stringify(selection));
-  return forwardRust(req, res, root, port, '/internal/download', { payload, download: true, method: 'POST', onValidated });
+  return forwardRust(req, res, root, port, '/internal/download', { payload, download: true, method: 'POST' });
 }
 
 function checkOrigin(req, res, next) {
@@ -243,8 +238,8 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
       forwardRustUpload(req, res, watchDir, name, Number(rustUploadPort), directory)),
     folders: rustUploadPort && ((req, res, directory, name) =>
       forwardRustFolders(req, res, watchDir, Number(rustUploadPort), directory, name)),
-    download: rustUploadPort && ((req, res, paths, onValidated) =>
-      forwardRustDownload(req, res, watchDir, Number(rustUploadPort), { paths, validateOnly: !!onValidated }, onValidated)),
+    download: rustUploadPort && ((req, res, selection) =>
+      forwardRustDownload(req, res, watchDir, Number(rustUploadPort), selection)),
     move: rustUploadPort && ((req, res, directory, paths) =>
       forwardRust(req, res, watchDir, Number(rustUploadPort), '/internal/move', {
         payload: Buffer.from(JSON.stringify({ directory, paths }))
