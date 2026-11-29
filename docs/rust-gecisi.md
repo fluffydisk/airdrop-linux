@@ -36,6 +36,8 @@ Grafik oturumunda yerel ve ortak pano arasında metin aktarmak için aynı komut
 
 `paste-clipboard` yerel panoyu ortak panoya, `copy-clipboard` ortak panoyu yerel panoya aktarır. Komutlar Wayland’da `wl-paste` ve `wl-copy`, X11’de `xclip` veya `xsel` kullanır. Ortak pano, UTF-8 metin ve 1 MiB sınırını HTTP sunucusuyla paylaşır.
 
+Rust ile hazırlanan Debian paketinde kurulu `airdrop` komutu dosya, ZIP ve pano işlemlerini paketin içindeki Rust ikilisiyle yürütür. Kurulu ortak klasörü ve varsa `server.env` içindeki `WATCH_DIR` değerini kullanır. `airdrop setup` ve `airdrop uninstall` mevcut kurulum aracına gider.
+
 ## HTTP yüklemesini deneme
 
 `airdrop-http`, Rust dosya çekirdeğini mevcut `PUT /files/{name}` sözleşmesine bağlayan yerel servistir. Geçici bir dizinle başlat.
