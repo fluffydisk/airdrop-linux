@@ -36,9 +36,11 @@ test('a saved Tailscale choice without its bundled provider fails explicitly and
  const {d,clients}=await fixture(t,{mode:'tailscale',configured:true,onboarded:true});assert.equal(clients.length,0);assert.equal(d.state.mode,'tailscale');assert.equal(d.state.status,'error');assert.match(d.state.message,/does not include/);assert.equal(d.state.url,'');
 });
 test('connection loss invalidates a pending health check and stale events cannot restore a link',async t=>{
- let release;const {d,clients}=await fixture(t,configured,{probe:()=>new Promise(r=>{release=r;})});
+ let release, started;
+ const probeStarted = new Promise(resolve => { started = resolve; });
+ const {d,clients}=await fixture(t,configured,{probe:()=>new Promise(r=>{release=r;started();})});
  const generation=d.generation,ready=d.receive({status:'checking',origin:'https://workspace.relay.example.com'},generation);
- await new Promise(r=>setImmediate(r));await d.receive({status:'reconnecting',message:'Retrying'},generation);release();await ready;
+ await probeStarted;await d.receive({status:'reconnecting',message:'Retrying'},generation);release();await ready;
  assert.equal(d.state.status,'reconnecting');assert.equal(d.state.url,'');
  await d.action('local');await d.receive({status:'checking',origin:'https://workspace.relay.example.com'},generation);assert.equal(d.state.mode,'local');
  assert.equal(clients[0].stops,1);

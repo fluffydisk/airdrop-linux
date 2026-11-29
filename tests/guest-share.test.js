@@ -1,13 +1,13 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),http=require('node:http');
 const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
-const {ShareGateway}=require('../lib/device-share');
+const {createShareGateway}=require('../lib/device-share');
 async function setup(t){
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'guest-test-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
  let proxied=0;
  const backend=http.createServer((req,res)=>{proxied++;res.end('PRIVATE WORKSPACE');});
  await new Promise(r=>backend.listen(0,'127.0.0.1',r));t.after(()=>{backend.closeAllConnections();backend.close();});
- const gateway=new ShareGateway({backend:'http://127.0.0.1:'+backend.address().port,guestRoot:root});
+ const gateway=createShareGateway({backend:'http://127.0.0.1:'+backend.address().port,guestRoot:root});
  await gateway.listen();t.after(()=>gateway.close());
  await fs.writeFile(path.join(root,'secret.txt'),'PRIVATE');await fs.writeFile(path.join(root,'chosen.txt'),'SELECTED');
  const session=await gateway.guest.start([path.join(root,'chosen.txt')]);

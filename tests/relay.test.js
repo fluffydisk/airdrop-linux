@@ -10,7 +10,7 @@ const { createRelay } = require('../lib/relay-server');
 const { RelayClient } = require('../lib/relay-client');
 const { RustRelayClient } = require('../lib/rust-relay-client');
 const { enrollDevice } = require('../lib/connection-service');
-const { ShareGateway } = require('../lib/device-share');
+const { createShareGateway } = require('../lib/device-share');
 const { relayUrl, proxyHeaders } = require('../lib/relay-protocol');
 const lookup = (host, options, cb) => options.all ? cb(null, [{address:'127.0.0.1',family:4}]) : cb(null, '127.0.0.1', 4);
 async function listen(server) { await new Promise(r => server.listen(0, '127.0.0.1', r)); return server.address().port; }
@@ -80,16 +80,21 @@ async function fixture(t, options={}) {
    res.setHeader('content-type','text/plain');res.end('private file: '+req.url);
  });
  const backendPort=await listen(backend);t.after(()=>{backend.closeAllConnections();backend.close();});
- const gateway=new ShareGateway({backend:'http://127.0.0.1:'+backendPort,secure:true});const target=await gateway.listen();t.after(()=>gateway.close());
+ const gateway=createShareGateway({backend:'http://127.0.0.1:'+backendPort,secure:true});const target=await gateway.listen();t.after(()=>gateway.close());
  const deviceKey = crypto.randomBytes(32).toString('base64url');
  const createClient = overrides => {
    const config = { url, accessKey, deviceKey, target: target.target, retryDelay: 50,
      transportOptions: { ca: cert, lookup }, caFile: path.join(dir, 'cert'), connectIp: '127.0.0.2', ...overrides };
    return clientBinary ? new RustRelayClient(clientBinary, config) : new RelayClient(config);
  };
- const states=[];let connected;
- const ready=new Promise(r=>{connected=r;});
- const client = createClient({onState:event=>{states.push(event);if(event.origin){gateway.setOrigin(event.origin);connected(event);}}});
+ const states=[];let connected, failed;
+ const ready=new Promise((resolve,reject)=>{connected=resolve;failed=reject;});
+ const client = createClient({onState:event=>{
+   if (!event.origin) { states.push(event); return; }
+   Promise.resolve(gateway.setOrigin(event.origin)).then(()=>{
+     states.push(event); connected(event);
+   },failed);
+ }});
  t.after(()=>client.stop());client.start();await ready;
  const dropConnection = () => {
    if (clientBinary) {
