@@ -3,16 +3,15 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::Workspace;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 pub struct Subscription {
-    generation: Uuid,
-    value: Value,
+    pub generation: Uuid,
+    pub value: Value,
 }
 
 pub struct Store {
@@ -45,13 +44,6 @@ impl Store {
         &self.records
     }
 
-    pub fn find(&self, generation: Uuid) -> Option<Value> {
-        self.records
-            .iter()
-            .find(|record| record.generation == generation)
-            .map(|record| record.value.clone())
-    }
-
     pub fn upsert(&mut self, value: Value) -> io::Result<()> {
         if !valid(&value) {
             return Err(io::Error::new(
@@ -72,12 +64,11 @@ impl Store {
         self.save(next)
     }
 
-    pub fn expire(&mut self, generation: &str) -> io::Result<()> {
-        let id = Uuid::parse_str(generation).map_err(io::Error::other)?;
+    pub fn expire(&mut self, generation: Uuid) -> io::Result<()> {
         let next: Vec<_> = self
             .records
             .iter()
-            .filter(|record| record.generation != id)
+            .filter(|record| record.generation != generation)
             .cloned()
             .collect();
         if next.len() != self.records.len() {

@@ -4,10 +4,10 @@ use std::os::unix::fs::MetadataExt;
 
 use crate::{Workspace, shared_path, validate_name};
 
-#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileSignature {
-    size: u64,
+    pub size: u64,
     mtime_ms: f64,
     ctime_ms: f64,
 }

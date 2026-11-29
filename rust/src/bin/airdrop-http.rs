@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use airdrop_workspace::{
-    Workspace, archive, clipboard, push, shared_path, snapshot, subscriptions, trash,
+    Workspace, archive, clipboard, notifications, push, shared_path, subscriptions, trash,
 };
 use axum::body::Body;
 use axum::extract::{Path, State, rejection::PathRejection};
@@ -20,15 +20,13 @@ use tokio::sync::Semaphore;
 use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
 
 struct Server {
-    workspace: Workspace,
+    workspace: Arc<Workspace>,
     authority: String,
     directory_identity: String,
     origin: String,
     file_operations: Arc<Semaphore>,
     trash_lock: std::sync::Mutex<()>,
-    subscriptions: Option<std::sync::Mutex<subscriptions::Store>>,
-    push: Option<push::Sender>,
-    push_deliveries: Semaphore,
+    subscriptions: Option<Arc<std::sync::Mutex<subscriptions::Store>>>,
 }
 
 #[tokio::main]
@@ -49,17 +47,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => false,
         _ => return Err(usage.into()),
     };
-    let subscriptions = if managed {
-        args.next()
-            .map(|path| subscriptions::Store::open(&PathBuf::from(path)))
-            .transpose()?
-            .map(std::sync::Mutex::new)
+    let push_state_dir = if managed {
+        args.next().map(PathBuf::from)
     } else {
         None
     };
     if args.len() != 0 {
         return Err(usage.into());
     }
+    let subscriptions = push_state_dir
+        .as_deref()
+        .map(subscriptions::Store::open)
+        .transpose()?
+        .map(|store| Arc::new(std::sync::Mutex::new(store)));
     let push = if subscriptions.is_some() {
         match (
             std::env::var("VAPID_PUBLIC_KEY")
@@ -83,9 +83,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let workspace = Workspace::open(&PathBuf::from(directory))?;
+    let directory = PathBuf::from(directory);
+    let workspace = Arc::new(Workspace::open(&directory)?);
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
+    let watcher = match (push, &subscriptions, push_state_dir) {
+        (Some(sender), Some(store), Some(path)) => Some(notifications::start(
+            directory,
+            Arc::clone(&workspace),
+            Workspace::open(&path)?,
+            Arc::clone(store),
+            sender,
+        )?),
+        _ => None,
+    };
     let state = Arc::new(Server {
         directory_identity: workspace.directory_identity()?,
         workspace,
@@ -94,8 +105,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         file_operations: Arc::new(Semaphore::new(8)),
         trash_lock: std::sync::Mutex::new(()),
         subscriptions,
-        push,
-        push_deliveries: Semaphore::new(8),
     });
     let shutdown = if managed {
         let (closed, shutdown) = tokio::sync::oneshot::channel();
@@ -122,9 +131,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/move", post(move_files))
             .route("/internal/copy", post(copy_files))
             .route("/internal/trash", post(trash_operation))
-            .route("/internal/snapshot", get(notification_snapshot))
             .route("/internal/subscriptions", post(subscription_operation))
-            .route("/internal/push", post(send_push))
             .route(
                 "/internal/clipboard",
                 get(clipboard_text)
@@ -141,6 +148,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = closed.await;
             }
             None => std::future::pending().await,
+        }
+        if let Some(watcher) = watcher {
+            watcher.abort();
+            let _ = watcher.await;
         }
     })
     .await?;
@@ -619,37 +630,9 @@ async fn clipboard_text(
     }
 }
 
-async fn notification_snapshot(
-    State(state): State<Arc<Server>>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Response {
-    if let Some(response) = reject_request(&state, &headers, &uri) {
-        return response;
-    }
-    let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
-        return problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Too many concurrent file operations",
-        );
-    };
-    match tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        snapshot::scan(&state.workspace)
-    })
-    .await
-    {
-        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
-        _ => problem(StatusCode::INTERNAL_SERVER_ERROR, "File scan failed"),
-    }
-}
-
 #[derive(serde::Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum SubscriptionRequest {
-    List,
-    Upsert { subscription: serde_json::Value },
-    Expire { generation: String },
+struct SubscriptionRequest {
+    subscription: serde_json::Value,
 }
 
 async fn subscription_operation(
@@ -661,12 +644,12 @@ async fn subscription_operation(
     if let Some(response) = reject_request(&state, &headers, &uri) {
         return response;
     }
-    if state.subscriptions.is_none() {
+    let Some(store) = state.subscriptions.clone() else {
         return problem(
-            StatusCode::NOT_FOUND,
+            StatusCode::SERVICE_UNAVAILABLE,
             "Push subscription store is unavailable",
         );
-    }
+    };
     let Ok(Json(request)) = request else {
         return problem(StatusCode::BAD_REQUEST, "Invalid push subscription");
     };
@@ -678,17 +661,10 @@ async fn subscription_operation(
     };
     match tokio::task::spawn_blocking(move || -> io::Result<_> {
         let _permit = permit;
-        let mut store = state
-            .subscriptions
-            .as_ref()
-            .expect("configured subscription store")
+        store
             .lock()
-            .map_err(|_| io::Error::other("subscription lock poisoned"))?;
-        match request {
-            SubscriptionRequest::List => return Ok(json!(store.list())),
-            SubscriptionRequest::Upsert { subscription } => store.upsert(subscription)?,
-            SubscriptionRequest::Expire { generation } => store.expire(&generation)?,
-        }
+            .map_err(|_| io::Error::other("subscription lock poisoned"))?
+            .upsert(request.subscription)?;
         Ok(json!({ "ok": true }))
     })
     .await
@@ -701,64 +677,6 @@ async fn subscription_operation(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Push subscription operation failed",
         ),
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct PushRequest {
-    generation: uuid::Uuid,
-    payload: String,
-}
-
-async fn send_push(
-    State(state): State<Arc<Server>>,
-    headers: HeaderMap,
-    uri: Uri,
-    request: Result<Json<PushRequest>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    if let Some(response) = reject_request(&state, &headers, &uri) {
-        return response;
-    }
-    let Some(sender) = &state.push else {
-        return problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Push delivery is unavailable",
-        );
-    };
-    let Ok(Json(request)) = request else {
-        return problem(StatusCode::BAD_REQUEST, "Invalid push request");
-    };
-    let Ok(_permit) = state.push_deliveries.try_acquire() else {
-        return problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Too many concurrent push deliveries",
-        );
-    };
-    let store_state = Arc::clone(&state);
-    let subscription = tokio::task::spawn_blocking(move || {
-        store_state
-            .subscriptions
-            .as_ref()
-            .and_then(|store| store.lock().ok())
-            .map(|store| store.find(request.generation))
-    })
-    .await;
-    let subscription = match subscription {
-        Ok(Some(Some(subscription))) => subscription,
-        Ok(Some(None)) => return Json(json!({ "ok": true })).into_response(),
-        _ => {
-            return problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Push subscription operation failed",
-            );
-        }
-    };
-    match sender.send(subscription, request.payload.as_bytes()).await {
-        push::Delivery::Delivered => Json(json!({ "ok": true })).into_response(),
-        push::Delivery::Gone => problem(StatusCode::GONE, "Push subscription expired"),
-        push::Delivery::NotFound => problem(StatusCode::NOT_FOUND, "Push subscription not found"),
-        push::Delivery::Failed => problem(StatusCode::BAD_GATEWAY, "Push delivery failed"),
-        push::Delivery::TimedOut => problem(StatusCode::GATEWAY_TIMEOUT, "Push delivery timed out"),
     }
 }
 

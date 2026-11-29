@@ -33,18 +33,15 @@ async function workspaceIdentity(root) {
   return `${directory.dev}:${directory.ino}`;
 }
 
-async function rustJson(root, port, route, payload) {
-  const headers = { 'x-airdrop-workspace': await workspaceIdentity(root) };
-  if (payload) headers['content-type'] = 'application/json';
-  const response = await fetch(`http://127.0.0.1:${port}${route}`, {
-    headers, signal: AbortSignal.timeout(30000),
-    ...(payload ? { method: 'POST', body: JSON.stringify(payload) } : {})
+async function registerRustSubscription(root, port, subscription) {
+  const headers = { 'x-airdrop-workspace': await workspaceIdentity(root), 'content-type': 'application/json' };
+  const response = await fetch(`http://127.0.0.1:${port}/internal/subscriptions`, {
+    method: 'POST', headers, signal: AbortSignal.timeout(30000), body: JSON.stringify({ subscription })
   });
+  await response.body?.cancel();
   if (!response.ok) {
-    await response.body?.cancel();
-    throw Object.assign(Error('Rust file service rejected the request'), { status: response.status });
+    throw Object.assign(Error('Rust file service rejected the subscription'), { status: response.status });
   }
-  return response.json();
 }
 
 async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, download = false, method = req.method, onValidated } = {}) {
@@ -140,45 +137,38 @@ function checkOrigin(req, res, next) {
 
 function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
   stateDir = process.env.AIRDROP_STATE_DIR || getPaths().pushState, sendNotification = (sub, data) => webpush.sendNotification(sub, data),
-  rustUploadPort = process.env.AIRDROP_RUST_UPLOAD_PORT, readSnapshot, initialSnapshot, subscriptionCommand, watch = true, stableMs = 1600, logger = console, maintenanceRoot = process.env.AIRDROP_HOME || path.dirname(watchDir) } = {}) {
+  rustUploadPort = process.env.AIRDROP_RUST_UPLOAD_PORT, registerSubscription, watch = true, stableMs = 1600, logger = console, maintenanceRoot = process.env.AIRDROP_HOME || path.dirname(watchDir) } = {}) {
   if (rustUploadPort && (!/^\d{1,5}$/.test(rustUploadPort) || Number(rustUploadPort) < 1 || Number(rustUploadPort) > 65535)) {
     throw new Error('AIRDROP_RUST_UPLOAD_PORT must be a valid local TCP port');
   }
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const subsFile = path.join(stateDir, 'subscriptions.json');
   const seenFile = path.join(stateDir, 'seen-files.json');
-  const savedSubscriptions = subscriptionCommand ? [] : loadJSON(subsFile, []);
+  const savedSubscriptions = registerSubscription ? [] : loadJSON(subsFile, []);
   let subscriptions = Array.isArray(savedSubscriptions) ? savedSubscriptions.filter(validSubscription) : [];
   let queue = Promise.resolve();
   function subscribe(sub) {
-    if (subscriptionCommand) return subscriptionCommand({ action: 'upsert', subscription: sub });
+    if (registerSubscription) return registerSubscription(sub);
     const index = subscriptions.findIndex(s => s.endpoint === sub.endpoint);
     if (index < 0) subscriptions.push(sub); else subscriptions[index] = sub;
     saveJSON(subsFile, subscriptions);
   }
   function notifyAll(payload) {
     queue = queue.then(async () => {
-      const records = subscriptionCommand
-        ? await subscriptionCommand({ action: 'list' })
-        : subscriptions.map(value => ({ value }));
-      for (const { value: sub, generation } of records) {
-        try { await sendNotification(sub, JSON.stringify(payload), generation); }
+      for (const sub of [...subscriptions]) {
+        try { await sendNotification(sub, JSON.stringify(payload)); }
         catch (error) {
           if ([404, 410].includes(error.statusCode)) {
             // A subscription refreshed during the request must not be discarded.
-            if (subscriptionCommand) {
-              await subscriptionCommand({ action: 'expire', generation });
-            } else {
-              subscriptions = subscriptions.filter(current => current !== sub);
-              saveJSON(subsFile, subscriptions);
-            }
+            subscriptions = subscriptions.filter(current => current !== sub);
+            saveJSON(subsFile, subscriptions);
           } else logger.warn('Temporary push failure:', error.statusCode || error.message);
         }
       }
     }).catch(error => logger.error('Push dispatch failed:', error.message));
     return queue;
   }
-  let scanning, closed = false;
+  let closed = false;
   const pending = new Map();
   function snapshot() {
     const files = Object.create(null);
@@ -204,8 +194,8 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     return files;
   }
   // Baseline each startup: existing files do not generate a notification storm.
-  const seen = Object.assign(Object.create(null), initialSnapshot ?? snapshot());
-  saveJSON(seenFile, seen);
+  const seen = Object.assign(Object.create(null), registerSubscription ? {} : snapshot());
+  if (!registerSubscription) saveJSON(seenFile, seen);
   function applySnapshot(current, now) {
     let changed = false;
     for (const name of Object.keys(seen)) {
@@ -226,18 +216,10 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     if (changed) saveJSON(seenFile, seen);
   }
   function scan(now = Date.now()) {
-    if (closed) return;
-    if (!readSnapshot) return applySnapshot(snapshot(), now);
-    if (!scanning) {
-      scanning = readSnapshot().then(current => {
-        if (!closed) applySnapshot(current, now);
-      }).finally(() => { scanning = null; });
-    }
-    return scanning;
+    if (!closed && !registerSubscription) applySnapshot(snapshot(), now);
   }
-  const scanError = error => logger.error('File scan failed:', error.message);
-  const timer = watch ? setInterval(() => {
-    try { scan()?.catch(scanError); } catch (error) { scanError(error); }
+  const timer = watch && !registerSubscription ? setInterval(() => {
+    try { scan(); } catch (error) { logger.error('File scan failed:', error.message); }
   }, 800) : null;
   const app = express();
   app.disable('x-powered-by');
@@ -286,7 +268,7 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     } catch { res.status(503).json({ push: true, share: false }); }
   });
   app.post('/subscribe', express.json({ limit: '16kb' }), async (req, res, next) => {
-    if (!subscriptionCommand && !validSubscription(req.body)) {
+    if (!registerSubscription && !validSubscription(req.body)) {
       return res.status(400).json({ error: 'Invalid push subscription' });
     }
     try {
@@ -355,9 +337,7 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     res.status(status).json({ error: status >= 500 ? 'File operation failed' : error.message });
   });
   return { app, scan, notifyAll, subscribe, close: () => { closed = true; clearInterval(timer); },
-    getSubscriptions: () => subscriptionCommand
-      ? subscriptionCommand({ action: 'list' }).then(records => records.map(record => record.value))
-      : [...subscriptions], idle: () => queue };
+    getSubscriptions: () => [...subscriptions], idle: () => queue };
 }
 function startRustHttp(binary, directory, stateDir) {
   const child = spawn(binary, [directory, '0', '--managed', stateDir], { stdio: ['pipe', 'pipe', 'inherit'], detached: true });
@@ -403,21 +383,12 @@ async function main() {
       await fs.promises.mkdir(stateDir, { recursive: true, mode: 0o700 });
       rust = await startRustHttp(binary, watchDir, stateDir);
     }
-    const readSnapshot = rust && (() => rustJson(watchDir, rust.port, '/internal/snapshot'));
-    const subscriptionCommand = rust && (command => rustJson(watchDir, rust.port, '/internal/subscriptions', command));
-    const sendNotification = rust && (async (_subscription, payload, generation) => {
-      try {
-        await rustJson(watchDir, rust.port, '/internal/push', { generation, payload });
-      } catch (error) {
-        error.statusCode = error.status;
-        throw error;
-      }
-    });
-    const initialSnapshot = readSnapshot && await readSnapshot();
-    service = createServer({ watchDir, stateDir, rustUploadPort: rust?.port, readSnapshot, initialSnapshot, subscriptionCommand, sendNotification });
+    const registerSubscription = rust && (subscription =>
+      registerRustSubscription(watchDir, rust.port, subscription));
+    service = createServer({ watchDir, stateDir, rustUploadPort: rust?.port, registerSubscription });
     const { createGateway } = require('./lib/gateway');
     const gateway = createGateway({ api: service.app, uiDir: process.env.AIRDROP_UI_DIR || getPaths().ui });
-    const server = gateway.listen(process.env.PORT || 6001, '127.0.0.1', () => console.log('Airdrop API listening on localhost'));
+    const server = gateway.listen(process.env.PORT || 6001, '127.0.0.1', () => console.log(`Airdrop API listening on localhost:${server.address().port}`));
     let stopping = false;
     function shutdown() {
       if (stopping) return;

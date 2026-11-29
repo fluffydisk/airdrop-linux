@@ -161,41 +161,6 @@ test('Rust-backed explorer uses the gateway for folders, uploads, downloads, mov
     once(child, 'exit').then(([code]) => { throw Error('Rust HTTP service exited: ' + code); })
   ]);
   const port = new URL(ready.replace('Listening on ', '')).port;
-  const { dev, ino } = await fs.stat(root, { bigint: true });
-  const readSnapshot = async () => {
-    const response = await fetch('http://127.0.0.1:' + port + '/internal/snapshot', {
-      headers: { 'x-airdrop-workspace': `${dev}:${ino}` }
-    });
-    assert.equal(response.status, 200);
-    return response.json();
-  };
-  await fs.mkdir(path.join(root, 'Bildirim'));
-  await fs.writeFile(path.join(root, 'Bildirim/mevcut.txt'), 'old');
-  await fs.writeFile(path.join(root, '.hidden-notice'), 'hidden');
-  await fs.symlink(temp, path.join(root, 'Bildirim/bağlantı'));
-  const notifications = [];
-  const initialSnapshot = await readSnapshot();
-  assert.deepEqual(Object.keys(initialSnapshot), ['Bildirim/mevcut.txt']);
-  const watcher = createServer({
-    watchDir: root, stateDir: path.join(temp, 'watcher'), watch: false, stableMs: 10,
-    readSnapshot, initialSnapshot, sendNotification: async (_subscriber, body) => notifications.push(JSON.parse(body))
-  });
-  t.after(watcher.close);
-  watcher.subscribe({ endpoint: 'https://push.invalid/fixture', keys: {} });
-  await watcher.scan(100);
-  await watcher.scan(120);
-  assert.equal(notifications.length, 0);
-  await fs.writeFile(path.join(root, 'Bildirim/yeni.txt'), 'Merhaba');
-  await Promise.all([watcher.scan(150), watcher.scan(165)]);
-  assert.equal(notifications.length, 0);
-  await watcher.scan(171);
-  await watcher.idle();
-  assert.deepEqual(notifications.map(({ fileName, size }) => ({ fileName, size })), [
-    { fileName: 'Bildirim/yeni.txt', size: 7 }
-  ]);
-  await watcher.scan(200);
-  await watcher.idle();
-  assert.equal(notifications.length, 1);
   const service = createServer({ watchDir: root, stateDir: path.join(temp, 'state'), rustUploadPort: port, watch: false });
   const gateway = createGateway({ api: service.app, uiDir: temp }).listen(0, '127.0.0.1');
   await once(gateway, 'listening');

@@ -162,83 +162,7 @@ test('cancelled archive stream releases sources and subsequent downloads work', 
   assert.equal(await archive.file('next.txt').async('string'), 'next');
 });
 
-test('Rust subscription storage reads legacy JSON and preserves a refresh during expiry', {
-  skip: !process.env.AIRDROP_TEST_RUST_HTTP, timeout: 10000
-}, async t => {
-  const { spawn } = require('node:child_process');
-  const { once } = require('node:events');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airdrop-rust-push-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const share = path.join(root, 'share');
-  await fs.mkdir(share);
-  const file = path.join(root, 'subscriptions.json');
-  const old = sub('legacy'), newer = { ...old, expirationTime: 3600 };
-  await fs.writeFile(file, JSON.stringify([old, { endpoint: 'invalid' }]));
-  const child = spawn(process.env.AIRDROP_TEST_RUST_HTTP, [share, '0', '--managed', root], {
-    stdio: ['pipe', 'pipe', 'inherit']
-  });
-  t.after(async () => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    const exit = once(child, 'exit');
-    child.stdin.end();
-    await exit;
-  });
-  const ready = await Promise.race([
-    once(child.stdout, 'data').then(([data]) => data.toString().trim()),
-    once(child, 'exit').then(() => { throw Error('Rust subscription service exited early'); })
-  ]);
-  const endpoint = new URL('/internal/subscriptions', ready.replace('Listening on ', ''));
-  const { dev, ino } = await fs.stat(share, { bigint: true });
-  const subscriptions = async command => {
-    const response = await fetch(endpoint, {
-      method: 'POST', headers: { 'content-type': 'application/json', 'x-airdrop-workspace': `${dev}:${ino}` },
-      body: JSON.stringify(command)
-    });
-    if (!response.ok) throw Object.assign(Error('Subscription request failed'), { status: response.status });
-    return response.json();
-  };
-  let started, release, waitForRefresh = true;
-  const startedSending = new Promise(resolve => { started = resolve; });
-  const refreshFinished = new Promise(resolve => { release = resolve; });
-  const service = createServer({
-    watchDir: share, stateDir: root, watch: false, subscriptionCommand: subscriptions,
-    sendNotification: async () => {
-      if (waitForRefresh) {
-        started(); await refreshFinished;
-      }
-      throw { statusCode: 410 };
-    }
-  });
-  const listener = service.app.listen(0, '127.0.0.1');
-  await once(listener, 'listening');
-  t.after(async () => {
-    service.close();
-    listener.closeAllConnections();
-    await new Promise(resolve => listener.close(resolve));
-  });
-  const subscribe = value => fetch('http://127.0.0.1:' + listener.address().port + '/subscribe', {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value)
-  });
-  assert.deepEqual(await service.getSubscriptions(), [old]);
-  assert.equal((await subscribe({ ...old, endpoint: 'http://push.example/invalid' })).status, 400);
-  const delivery = service.notifyAll({ body: 'update' });
-  await startedSending;
-  try {
-    assert.equal((await subscribe(newer)).status, 201);
-  } finally {
-    release();
-  }
-  await delivery;
-  assert.deepEqual(await service.getSubscriptions(), [newer]);
-  assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')), [newer]);
-  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
-  waitForRefresh = false;
-  await service.notifyAll({ body: 'expire' });
-  assert.deepEqual(await service.getSubscriptions(), []);
-  assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')), []);
-});
-
-test('managed Rust Web Push signs and encrypts HTTPS deliveries', {
+test('managed Rust watcher delivers stable files over HTTPS and expires only stale subscriptions', {
   skip: !process.env.AIRDROP_TEST_RUST_HTTP, timeout: 10000
 }, async t => {
   const { execFileSync, spawn } = require('node:child_process');
@@ -250,17 +174,26 @@ test('managed Rust Web Push signs and encrypts HTTPS deliveries', {
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const share = path.join(root, 'share');
   await fs.mkdir(share);
+  const nested = path.join(share, 'Belgeler');
+  await fs.mkdir(nested);
+  await fs.writeFile(path.join(nested, 'mevcut.txt'), 'existing');
+  await fs.writeFile(path.join(share, '.hidden'), 'hidden');
+  await fs.symlink(root, path.join(share, 'shortcut'));
   const keyFile = path.join(root, 'key.pem');
   const certificate = path.join(root, 'certificate.pem');
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
     '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', keyFile, '-out', certificate],
   { stdio: 'ignore' });
   const requests = [];
-  let status = 201;
+  let releaseRefresh;
+  const refreshFinished = new Promise(resolve => { releaseRefresh = resolve; });
+  t.after(() => releaseRefresh());
   const listener = createHttpsServer({ key: await fs.readFile(keyFile), cert: await fs.readFile(certificate) }, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     requests.push({ headers: req.headers, method: req.method, path: req.url, body: Buffer.concat(chunks) });
+    if (req.url === '/renewed') await refreshFinished;
+    const status = { '/renewed': 410, '/expired': 404, '/temporary': 503, '/success': 201 }[req.url];
     res.writeHead(status).end();
   }).listen(0, '127.0.0.1');
   t.after(() => {
@@ -270,40 +203,70 @@ test('managed Rust Web Push signs and encrypts HTTPS deliveries', {
   await once(listener, 'listening');
   const origin = 'https://127.0.0.1:' + listener.address().port;
 
-  const { publicKey, privateKey } = generateVAPIDKeys();
-  const subject = 'mailto:push@example.com';
-  const child = spawn(process.env.AIRDROP_TEST_RUST_HTTP, [share, '0', '--managed', root], {
-    env: { ...process.env, VAPID_PUBLIC_KEY: publicKey, VAPID_PRIVATE_KEY: privateKey,
-      VAPID_CONTACT_EMAIL: subject, SSL_CERT_FILE: certificate },
-    stdio: ['pipe', 'pipe', 'inherit']
-  });
-  const exited = once(child, 'exit');
-  t.after(async () => { child.stdin.end(); await exited; });
-  const ready = await Promise.race([
-    once(child.stdout, 'data').then(([data]) => data.toString().trim()),
-    exited.then(() => { throw Error('Rust push service exited early'); })
-  ]);
-  const { dev, ino } = await fs.stat(share, { bigint: true });
-  const internal = (route, body) => fetch(new URL(route, ready.replace('Listening on ', '')), {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-airdrop-workspace': `${dev}:${ino}` },
-    body: JSON.stringify(body)
-  });
   const recipient = createECDH('prime256v1');
   const recipientKey = recipient.generateKeys();
   const auth = randomBytes(16);
-  const subscription = { endpoint: origin + '/push', keys: { p256dh: recipientKey.toString('base64url'), auth: auth.toString('base64url') } };
-  assert.ok((await internal('/internal/subscriptions', { action: 'upsert', subscription })).ok);
-  const [{ generation }] = await (await internal('/internal/subscriptions', { action: 'list' })).json();
-  const payload = JSON.stringify({ body: 'Merhaba, dosyan hazır' });
-  const deliver = async expected => {
-    const response = await internal('/internal/push', { generation, payload });
-    assert.equal(response.status, expected, await response.text());
-  };
-  await deliver(200);
+  const subscription = name => ({
+    endpoint: origin + '/' + name,
+    keys: { p256dh: recipientKey.toString('base64url'), auth: auth.toString('base64url') }
+  });
+  const renewed = { ...subscription('renewed'), expirationTime: 3600 };
+  const storeFile = path.join(root, 'subscriptions.json');
+  await fs.writeFile(storeFile, JSON.stringify([
+    subscription('renewed'), subscription('expired'), subscription('temporary'), { endpoint: 'invalid' }
+  ]));
+  const { publicKey, privateKey } = generateVAPIDKeys();
+  const subject = 'mailto:push@example.com';
+  const child = spawn(process.execPath, [path.resolve(__dirname, '../push-server.js')], {
+    env: { ...process.env, VAPID_PUBLIC_KEY: publicKey, VAPID_PRIVATE_KEY: privateKey,
+      VAPID_CONTACT_EMAIL: subject, SSL_CERT_FILE: certificate,
+      AIRDROP_RUST_HTTP_BIN: process.env.AIRDROP_TEST_RUST_HTTP, AIRDROP_RUST_UPLOAD_PORT: '',
+      WATCH_DIR: share, AIRDROP_STATE_DIR: root, AIRDROP_HOME: root, PORT: '0' },
+    stdio: ['ignore', 'pipe', 'inherit']
+  });
+  const exited = once(child, 'exit');
+  t.after(async () => { child.kill(); await exited; });
+  const port = await Promise.race([
+    (async () => {
+      for await (const line of require('node:readline').createInterface({ input: child.stdout })) {
+        const match = /^Airdrop API listening on localhost:(\d+)$/.exec(line);
+        if (match) return match[1];
+      }
+      throw Error('Managed gateway did not report its port');
+    })(),
+    exited.then(() => { throw Error('Managed gateway exited early'); })
+  ]);
+  const register = subscription => fetch(`http://127.0.0.1:${port}/push/subscribe`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(subscription)
+  });
+  const seenFile = path.join(root, 'seen-files.json');
+  assert.deepEqual(Object.keys(JSON.parse(await fs.readFile(seenFile, 'utf8'))), ['Belgeler/mevcut.txt']);
+  assert.equal((await register({ endpoint: 'http://example.com' })).status, 400);
+  assert.equal((await register(subscription('success'))).status, 201);
+  assert.equal(requests.length, 0);
 
-  const [{ headers, method, path: endpointPath, body }] = requests;
+  const fileName = 'Belgeler/yeni.txt';
+  const contents = 'Merhaba, dosyan hazır';
+  const size = Buffer.byteLength(contents);
+  await fs.writeFile(path.join(share, fileName), contents);
+  const until = async check => {
+    const deadline = Date.now() + 5000;
+    while (!(await check())) {
+      assert.ok(Date.now() < deadline, 'Timed out waiting for managed Rust notification');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  try {
+    await until(() => requests.length > 0);
+    assert.equal((await register(renewed)).status, 201);
+  } finally {
+    releaseRefresh();
+  }
+  await until(() => requests.length >= 4);
+  assert.deepEqual(requests.map(r => r.path), ['/renewed', '/expired', '/temporary', '/success']);
+  const { headers, method, body } = requests[3];
   assert.equal(method, 'POST');
-  assert.equal(endpointPath, '/push');
   assert.equal(headers.ttl, '2419200');
   assert.equal(headers['content-encoding'], 'aes128gcm');
   const [, jwt, vapidKey] = /^vapid t=([^,]+), k=(.+)$/.exec(headers.authorization);
@@ -330,11 +293,11 @@ test('managed Rust Web Push signs and encrypts HTTPS deliveries', {
   decipher.setAuthTag(record.subarray(-16));
   const decrypted = Buffer.concat([decipher.update(record.subarray(0, -16)), decipher.final()]);
   const marker = decrypted.lastIndexOf(2);
-  assert.deepEqual(decrypted.subarray(0, marker), Buffer.from(payload));
+  assert.deepEqual(JSON.parse(decrypted.subarray(0, marker)), {
+    title: 'New file received', body: fileName, fileName, size
+  });
   assert.ok(decrypted.subarray(marker + 1).every(byte => byte === 0));
 
-  for (const [upstream, local] of [[404, 404], [410, 410], [503, 502]]) {
-    status = upstream;
-    await deliver(local);
-  }
+  assert.deepEqual(JSON.parse(await fs.readFile(storeFile, 'utf8')), [renewed, subscription('temporary'), subscription('success')]);
+  assert.equal((await fs.stat(storeFile)).mode & 0o777, 0o600);
 });
