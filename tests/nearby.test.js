@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs/promises'), os = require('node:os'), path = require('node:path'), crypto = require('node:crypto');
+const https = require('node:https');
 const { Nearby, code } = require('../lib/nearby');
 const { CHUNK, hash, runPeerWorker } = require('../lib/peer-store');
 const { interfaces } = require('../lib/sharing/addresses');
@@ -87,6 +88,19 @@ test('decline and unpaired devices cannot create transfers; certificate mismatch
   b.server.on('request', () => requests++);
   await assert.rejects(a.request({ ...a.peers.get(b.id), id: 'a'.repeat(64) }, '/pair', { name: 'Other' }), /identity changed/);
   assert.equal(requests, 0);
+  const status = (pathname, headers, identity) => new Promise((resolve, reject) => {
+    const req = https.get({ ...identity, hostname: '127.0.0.1', port: b.port, path: pathname,
+      agent: false, rejectUnauthorized: false, headers }, res => {
+      res.resume();
+      res.once('end', () => resolve(res.statusCode));
+      res.once('error', reject);
+    });
+    req.once('error', reject);
+  });
+  assert.equal(await status('/hello', { 'x-airdrop-nearby-peer': a.id }), 403);
+  assert.equal(await status('/hello', { Origin: 'https://example.org' }, a.identity), 403);
+  b.settings.trusted[b.id] = { name: 'Bob' };
+  assert.equal(await status('/transfers/' + 'a'.repeat(32), { 'x-airdrop-nearby-peer': b.id }, a.identity), 403);
   assert.deepEqual(await fs.readdir(path.join(root, 'Bob', 'incoming')), []);
 });
 test('interruption resumes verified chunks after receiver restart and repairs stored corruption', async t => {

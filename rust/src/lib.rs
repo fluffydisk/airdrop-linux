@@ -10,6 +10,7 @@ pub mod notifications;
 pub mod peer_client;
 pub mod peer_profile;
 pub mod peer_receive;
+pub mod peer_server;
 pub mod push;
 pub mod registration;
 pub mod relay;
