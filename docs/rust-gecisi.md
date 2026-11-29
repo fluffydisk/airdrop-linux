@@ -66,7 +66,7 @@ dufs’u aynı komutla başlatmak için `bash scripts/start-rust-server.sh --wit
 `cargo build --release --locked --bin airdrop-relay` ile röle sunucusunu derle.
 `target/release/airdrop-relay` mevcut röle ortam değişkenlerini, TLS sertifikasını ve özel anahtarı kullanır. Mevcut masaüstü istemcisiyle cihaz kaydı, HTTP tünelleri ve akış halinde dosya aktarımı doğrulandı. [Röle yapılandırması](device-sharing.md)
 
-`cargo build --release --locked --bin airdrop-relay-client` ile istemciyi derleyebilirsin. Masaüstünü başlatmadan önce `AIRDROP_RUST_RELAY_CLIENT_BIN` değerini ikilinin mutlak yoluna ayarlarsan yönetilen röle seçeneği Rust istemcisini kullanır. İstemci iki röle uygulamasıyla da TLS, eşleştirme, akış halinde aktarım ve yeniden bağlanma testlerinden geçti.
+`cargo build --release --locked --bin airdrop-relay-client` ile istemciyi derleyebilirsin. Masaüstünü başlatmadan önce `AIRDROP_RUST_RELAY_CLIENT_BIN` değerini ikilinin mutlak yoluna ayarlarsan yönetilen röle seçeneği cihaz kaydını ve tünel bağlantısını Rust üzerinden yürütür. İstemci iki röle uygulamasıyla da TLS, eşleştirme, akış halinde aktarım ve yeniden bağlanma testlerinden geçti.
 
 ## Geçiş sırası
 

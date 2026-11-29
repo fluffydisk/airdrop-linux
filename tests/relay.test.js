@@ -9,14 +9,19 @@ const { createInterface } = require('node:readline');
 const { createRelay } = require('../lib/relay-server');
 const { RelayClient } = require('../lib/relay-client');
 const { RustRelayClient } = require('../lib/rust-relay-client');
+const { enrollDevice } = require('../lib/connection-service');
 const { ShareGateway } = require('../lib/device-share');
 const { relayUrl, proxyHeaders } = require('../lib/relay-protocol');
 const lookup = (host, options, cb) => options.all ? cb(null, [{address:'127.0.0.1',family:4}]) : cb(null, '127.0.0.1', 4);
 async function listen(server) { await new Promise(r => server.listen(0, '127.0.0.1', r)); return server.address().port; }
-async function fixture(t, options={}) {
+async function certificates(t) {
  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'airdrop-relay-')); t.after(() => fs.rm(dir, {recursive:true,force:true}));
  await promisify(execFile)('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',path.join(dir,'key'),'-out',path.join(dir,'cert'),'-subj','/CN=relay.test','-addext','subjectAltName=DNS:relay.test,DNS:*.relay.test']);
  const cert=await fs.readFile(path.join(dir,'cert')), key=await fs.readFile(path.join(dir,'key'));
+ return {dir, cert, key};
+}
+async function fixture(t, options={}) {
+ const {dir, cert, key} = await certificates(t);
  const accessKey=crypto.randomBytes(32).toString('hex');
  let port;
  if (process.env.AIRDROP_TEST_RUST_RELAY) {
@@ -92,7 +97,7 @@ async function fixture(t, options={}) {
    } else client.control.destroy();
  };
  const headers = { authorization: 'Bearer ' + accessKey, 'x-airdrop-device': deviceKey };
- return {client,gateway,url,request,states,cert,accessKey,headers,dropConnection,createClient};
+ return {client,gateway,url,request,states,cert,certFile:path.join(dir,'cert'),accessKey,headers,dropConnection,createClient};
 }
 test('TLS reverse tunnel pairs a browser, streams uploads/downloads and revokes access on disconnect', {timeout:20000}, async t=>{
  const f=await fixture(t), origin=f.gateway.origin;
@@ -165,11 +170,65 @@ test('automatic enrollment issues a device-scoped credential and enforces rate l
  const first=await f.request(f.url+'/v1/enroll',{method:'POST',headers});assert.equal(first.status,200);
  const key=JSON.parse(first.body).accessKey;assert.match(key,/^device\.[a-f0-9]{64}$/);assert.notEqual(key,f.accessKey);
  const foreign=await f.request(f.url+'/v1/control',{method:'POST',headers:{authorization:'Bearer '+key,'x-airdrop-device':b}});assert.equal(foreign.status,401);
- const {enrollDevice}=require('../lib/connection-service');
- assert.equal(await enrollDevice({url:f.url,deviceKey:a,transportOptions:{ca:f.cert,lookup}}),key);
+ const binary = process.env.AIRDROP_TEST_RUST_RELAY_CLIENT;
+ const enroll = binary
+   ? () => require('../lib/rust-relay-client').enrollRust(binary, {url:f.url,deviceKey:a,caFile:f.certFile,connectIp:'127.0.0.1'})
+   : () => enrollDevice({url:f.url,deviceKey:a,transportOptions:{ca:f.cert,lookup}});
+ assert.equal(await enroll(),key);
  const limited=await f.request(f.url+'/v1/enroll',{method:'POST',headers});assert.equal(limited.status,429);
  const {deviceId}=require('../lib/relay-protocol');
  const events=[];const client=f.createClient({accessKey:key,deviceKey:a,target:'http://127.0.0.1:1',onState:e=>events.push(e)});t.after(()=>client.stop());client.start();
  for(let i=0;i<100&&!events.some(e=>e.origin);i++)await new Promise(r=>setTimeout(r,10));
  assert.equal(new URL(events.find(e=>e.origin).origin).hostname,deviceId(a)+'.relay.test');
+});
+
+test('desktop Rust enrollment rejects invalid replies and closes an aborted TLS request', {
+  skip: !process.env.AIRDROP_TEST_RUST_RELAY_CLIENT,
+  timeout: 10000
+}, async t => {
+  const {dir, cert, key} = await certificates(t);
+  const settings = {
+    AIRDROP_RUST_RELAY_CLIENT_BIN: process.env.AIRDROP_TEST_RUST_RELAY_CLIENT,
+    AIRDROP_RELAY_CA_FILE: path.join(dir, 'cert'),
+    AIRDROP_RELAY_CONNECT_IP: '127.0.0.1'
+  };
+  for (const [name, value] of Object.entries(settings)) {
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
+  }
+  let reply;
+  let connected, disconnected;
+  const pending = new Promise(resolve => { connected = resolve; });
+  const closed = new Promise(resolve => { disconnected = resolve; });
+  const requests = [];
+  const server = https.createServer({cert,key}, (req, res) => {
+    requests.push({method:req.method, path:req.url, authorization:req.headers.authorization,
+      deviceKey:req.headers['x-airdrop-device'], length:req.headers['content-length']});
+    if (reply !== undefined) return res.end(reply);
+    res.once('close', disconnected);
+    connected();
+  });
+  const port = await listen(server);
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const opts = { url: 'https://relay.test:' + port, deviceKey: crypto.randomBytes(32).toString('base64url') };
+  reply = 'x'.repeat(2049);
+  await assert.rejects(enrollDevice(opts), /Invalid connection service response/);
+  reply = JSON.stringify({ accessKey: 'invalid' });
+  await assert.rejects(enrollDevice(opts), /could not register this computer/);
+  reply = undefined;
+  const controller = new AbortController();
+  const enrollment = assert.rejects(enrollDevice({ ...opts, signal: controller.signal }), { name: 'AbortError' });
+  await pending;
+  controller.abort();
+  await Promise.all([enrollment, closed]);
+  assert.equal(requests.length, 3);
+  for (const request of requests) {
+    assert.deepEqual(request, {
+      method:'POST', path:'/v1/enroll', authorization:undefined, deviceKey:opts.deviceKey, length:'0'
+    });
+  }
 });
