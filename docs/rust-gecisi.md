@@ -72,6 +72,10 @@ Rust ile hazırlanan yönetilen paketin ilk çalıştırmasında Rust, ortak dos
 
 `cargo build --release --locked --bin airdrop-relay-client` ile istemciyi derleyebilirsin. Masaüstünü başlatmadan önce `AIRDROP_RUST_RELAY_CLIENT_BIN` değerini ikilinin mutlak yoluna ayarlarsan yönetilen röle seçeneği cihaz kaydını ve tünel bağlantısını Rust üzerinden yürütür. İstemci iki röle uygulamasıyla da TLS, eşleştirme, akış halinde aktarım ve yeniden bağlanma testlerinden geçti.
 
+## Uygulama içi güncelleme
+
+Rust ikilileriyle hazırlanan betik kurulumunda masaüstü süreci güncelleme paketinin HTTPS bağlantısını açar. Rust gelen baytları akış halinde yazar ve indirmenin boyutu ile SHA-256 değeri sürüm bildirimindekilerle eşleştiğinde paketi açma aşamasına verir. Paket yöneticisinin denetimindeki kurulumlar kendi güncelleme kaynaklarını kullanır.
+
 ## Geçiş sırası
 
 Masaüstünün QR eşleştirmesini, çalışma alanı HTTP geçidini ve misafir paylaşımını Rust üzerinden denemek için `cargo build --release --locked --bin airdrop-share-gateway` çalıştır. Masaüstünü kaynak koddan başlatırken `AIRDROP_RUST_SHARE_GATEWAY_BIN` değerini derlenen ikilinin mutlak yoluna ayarla. Bu seçim yerel ağ ve HTTPS rölesi üzerinden kurulan oturumlarda geçerlidir. Misafir oturumu ve dosya akışları Rust sürecinde çalışır. Rust, misafirlerden gelen yüklemeleri her davet için oluşturulan ayrı klasöre kaydeder. Masaüstü arayüzü seçilen dosyaları Rust’a iletir ve dönen davetle QR kodunu oluşturur.

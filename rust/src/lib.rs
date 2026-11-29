@@ -18,6 +18,7 @@ pub mod subscriptions;
 pub mod transfer;
 pub mod trash;
 pub mod ui_assets;
+pub mod update_package;
 use std::collections::HashSet;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read};

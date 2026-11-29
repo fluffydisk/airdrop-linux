@@ -305,6 +305,30 @@ fn write_response(result: impl Serialize) -> Result<(), Box<dyn std::error::Erro
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("verify-update-stdio")) && args.len() == 3 {
+        let stage = PathBuf::from(args.next().expect("update stage"));
+        let size = args
+            .next()
+            .and_then(|arg| arg.into_string().ok())
+            .ok_or("Invalid update package size")?
+            .parse()?;
+        let hash = args
+            .next()
+            .and_then(|arg| arg.into_string().ok())
+            .ok_or("Invalid update package checksum")?;
+        let mut output = io::stdout().lock();
+        airdrop_workspace::update_package::stage_verified(
+            &stage,
+            size,
+            &hash,
+            io::stdin().lock(),
+            |written| {
+                writeln!(output, "{written}")?;
+                output.flush()
+            },
+        )?;
+        return Ok(());
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("initialize")) && args.len() == 1 {
         let root = PathBuf::from(args.next().expect("workspace root"));
         let home = env::home_dir().ok_or("Could not determine the home directory")?;

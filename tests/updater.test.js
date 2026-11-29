@@ -13,12 +13,17 @@ async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airdrop-update-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   for (const dir of ['app/server', 'files', 'config', 'state']) await fs.mkdir(path.join(root, dir), { recursive: true });
+  if (process.env.AIRDROP_TEST_RUST_WORKSPACE) {
+    const binaries = path.join(root, 'app/desktop/resources/app/core/bin');
+    await fs.mkdir(binaries, { recursive: true });
+    await fs.copyFile(process.env.AIRDROP_TEST_RUST_WORKSPACE, path.join(binaries, 'airdrop-workspace'));
+  }
   await fs.writeFile(path.join(root, 'app/server/package.json'), '{"version":"1.4.0"}');
   await fs.writeFile(path.join(root, 'files/user.txt'), 'USER DATA'); await fs.writeFile(path.join(root, 'config/server.env'), 'SECRET');
   await fs.writeFile(path.join(root, 'state/runtime.json'), JSON.stringify({ node: process.execPath }));
   return root;
 }
-async function packageFixture(t, { corrupt = false, unsafe = false } = {}) {
+async function packageFixture(t, { corrupt = false, unsafe = false, body = 'normal' } = {}) {
   const zip = new JSZip();
   for (const [name, data] of Object.entries({ 'app/server/package.json': '{"version":"1.5.0"}', 'app/server/push-server.js': '// server', 'app/ui/index.html': 'new UI', 'app/desktop/Airdrop': 'binary' })) zip.file(name, data, { unixPermissions: name.endsWith('Airdrop') ? 0o100755 : 0o100644 });
   if (unsafe) zip.file('app/../../outside', 'ESCAPE');
@@ -30,7 +35,11 @@ async function packageFixture(t, { corrupt = false, unsafe = false } = {}) {
   const server = http.createServer((req, res) => {
     if (req.url.includes('/releases/latest')) res.end(JSON.stringify(release));
     else if (req.url.endsWith('airdrop-update.json')) res.end(JSON.stringify(manifest));
-    else if (req.url.endsWith('.zip')) res.end(bytes);
+    else if (req.url.endsWith('.zip')) {
+      if (body === 'oversize') res.end(Buffer.concat([bytes, Buffer.from('extra data')]));
+      else if (body === 'short') res.end(bytes.subarray(0, -1));
+      else res.end(bytes);
+    }
     else { res.statusCode = 404; res.end(); }
   });
   server.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
@@ -60,7 +69,10 @@ test('portable updates expose the matching AppImage download without changing fu
 test('verified update replaces the complete app and preserves data and an old-version backup', async t => {
   const root = await fixture(t), { fetcher } = await packageFixture(t);
   const release = await updater.check('1.4.0', { fetcher, arch: 'x64' });
-  const prepared = await updater.prepare(root, release, { fetcher }); const calls = [];
+  const updates = [];
+  const prepared = await updater.prepare(root, release, { fetcher, progress: fraction => updates.push(fraction) }); const calls = [];
+  assert.equal(updates.at(-1), 1);
+  assert.ok(updates.every((fraction, index) => fraction > (updates[index - 1] || 0) && fraction <= 1));
   await updater.activate(root, prepared, { relaunch: false, control: async action => calls.push(action), health: async () => {} });
   assert.deepEqual(calls, ['stop', 'start']);
   assert.equal(JSON.parse(await fs.readFile(path.join(root, 'app/server/package.json'))).version, '1.5.0');
@@ -71,11 +83,11 @@ test('verified update replaces the complete app and preserves data and an old-ve
   assert.equal((await fs.stat(path.join(root, 'app/desktop/Airdrop'))).mode & 0o777, 0o755);
   await assert.rejects(fs.access(updater.statePaths(root).marker));
 });
-test('corrupt downloads and unsafe ZIP entries never replace the app', async t => {
-  for (const options of [{ corrupt: true }, { unsafe: true }]) {
+test('invalid package length, checksums and unsafe ZIP entries never replace the app', async t => {
+  for (const options of [{ corrupt: true }, { body: 'short' }, { body: 'oversize' }, { unsafe: true }]) {
     const root = await fixture(t), { fetcher } = await packageFixture(t, options);
     const release = await updater.check('1.4.0', { fetcher, arch: 'x64' });
-    await assert.rejects(updater.prepare(root, release, { fetcher }), /checksum|Unsafe/);
+    await assert.rejects(updater.prepare(root, release, { fetcher }), /size|checksum|Unsafe/);
     assert.equal(JSON.parse(await fs.readFile(path.join(root, 'app/server/package.json'))).version, '1.4.0');
     assert.equal((await fs.readdir(root)).some(name => name.startsWith('.app-update-')), false);
   }
