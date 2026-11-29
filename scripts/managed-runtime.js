@@ -10,6 +10,7 @@ process.env.AIRDROP_INSTALL_MANIFEST = path.join(code, 'distribution.json');
 const { distribution } = require('../lib/installation');
 const { getPaths } = require('../lib/paths');
 const { initialize, record, available, read, runtimeConfig, saveRuntimeConfig } = require('../lib/manage');
+const { bundledRustBinary } = require('../lib/rust-runtime');
 const dist = distribution();
 const version = require('../package.json').version;
 if (!['flatpak','snap'].includes(dist.source) && !process.env.AIRDROP_HOME) {
@@ -27,12 +28,13 @@ function child(command, args, options = {}) {
   return proc;
 }
 let stopping = false;
+let shutdownTimeout = 5000;
 function shutdown(code = 0) {
   if (stopping) return; stopping = true;
   controlServer?.close();
   for (const proc of children) proc.kill('SIGTERM');
-  const timeout = setTimeout(() => { for (const proc of children) proc.kill('SIGKILL'); process.exit(code); }, 5000);
-  Promise.all(children.map(proc => proc.exitCode !== null ? Promise.resolve() : new Promise(resolve => proc.once('exit',resolve)))).then(()=>{ clearTimeout(timeout); process.exit(code); });
+  const timeout = setTimeout(() => { for (const proc of children) proc.kill('SIGKILL'); process.exit(code); }, shutdownTimeout);
+  Promise.all(children.map(proc => proc.exitCode !== null || proc.signalCode !== null || !proc.pid ? Promise.resolve() : new Promise(resolve => proc.once('exit',resolve)))).then(()=>{ clearTimeout(timeout); process.exit(code); });
 }
 process.on('SIGTERM',()=>shutdown()); process.on('SIGINT',()=>shutdown());
 async function prepare() {
@@ -43,10 +45,19 @@ async function prepare() {
 }
 async function backend() {
   await available(5000); await available(6001); await prepare();
-  const dufs = child(path.join(code,'runtime/dufs'), [paths.files,'--bind','127.0.0.1','--port','5000','--allow-upload','--allow-delete','--allow-search','--allow-archive','--render-try-index','--hidden','.airdrop-*']);
   process.env.AIRDROP_ENV_FILE = paths.env; process.env.AIRDROP_UI_DIR = paths.ui;
-  const api = child(path.join(code,'runtime/node'), [path.join(code,'server/push-server.js')]);
-  for (const proc of [dufs,api]) proc.once('exit',exit => { if (!stopping) shutdown(exit || 1); });
+  const dufsBinary = path.join(code,'runtime/dufs');
+  const rust = bundledRustBinary(path.join(code, 'desktop/resources/app/core'), 'airdrop-http');
+  // The Rust supervisor can wait five seconds each for the API and dufs.
+  if (rust) shutdownTimeout = 12000;
+  const backendProcesses = rust
+    ? [child(rust, ['--server', '--with-dufs', '--parent-pipe'], {
+        stdio: ['pipe', 'inherit', 'inherit'],
+        env: { ...process.env, PORT: '6001', AIRDROP_FILE_PORT: '5000', AIRDROP_DUFS_BIN: dufsBinary }
+      })]
+    : [child(dufsBinary, [paths.files,'--bind','127.0.0.1','--port','5000','--allow-upload','--allow-delete','--allow-search','--allow-archive','--render-try-index','--hidden','.airdrop-*']),
+      child(path.join(code,'runtime/node'), [path.join(code,'server/push-server.js')])];
+  for (const proc of backendProcesses) proc.once('exit',exit => { if (!stopping) shutdown(exit || 1); });
   for (let i=0;i<50;i++) {
     try {
       const h=await fetch('http://127.0.0.1:6001/push/health');

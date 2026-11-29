@@ -13,7 +13,21 @@ async function verify(directory) {
   }
   return Object.keys(metadata.dependencies || {}).length;
 }
-if (require.main === module) verify(process.argv[2] || path.resolve(__dirname, `../desktop/out/Airdrop-linux-${process.arch}/resources/app`))
-  .then(count => console.log(`Verified ${count} packaged production dependencies and native identity generation`))
-  .catch(error => { console.error(error.message); process.exitCode = 1; });
+function verifyCore(directory) {
+  const load = createRequire(path.resolve(directory, 'package.json'));
+  load('./core/lib/device-share');
+  load('./core/lib/rust-share-gateway');
+  load('./core/lib/rust-relay-client');
+  const { bundledRustBinary } = load('./core/lib/rust-runtime');
+  const binaries = ['airdrop-http', 'airdrop-share-gateway', 'airdrop-relay-client']
+    .filter(name => bundledRustBinary(path.resolve(directory, 'core'), name));
+  if (binaries.length !== 0 && binaries.length !== 3) throw Error('Incomplete set of bundled Rust services');
+}
+if (require.main === module) {
+  const directory = process.argv[2] || path.resolve(__dirname, `../desktop/out/Airdrop-linux-${process.arch}/resources/app`);
+  verify(directory).then(count => {
+    verifyCore(directory);
+    console.log(`Verified ${count} packaged production dependencies, native identity generation and sharing modules`);
+  }).catch(error => { console.error(error.message); process.exitCode = 1; });
+}
 module.exports = { verify };

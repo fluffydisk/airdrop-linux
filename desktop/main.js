@@ -13,6 +13,15 @@ const { getPaths } = require('./core/lib/paths');
 const { readSharedClipboard, writeSharedClipboard, validateText, readClipboardFile, readClipboardFiles } = require('./clipboard');
 const { workspaceUrl, checkConnection } = require('./connection');
 const { openFolder, dragFiles, withPortalFiles, retrieveClipboardFiles } = require('./file-integration');
+const { bundledRustBinary } = require('./core/lib/rust-runtime');
+for (const [variable, name] of [
+  ['AIRDROP_RUST_SHARE_GATEWAY_BIN', 'airdrop-share-gateway'],
+  ['AIRDROP_RUST_RELAY_CLIENT_BIN', 'airdrop-relay-client']
+]) {
+  if (process.env[variable]) continue;
+  const binary = bundledRustBinary(path.join(__dirname, 'core'), name);
+  if (binary) process.env[variable] = binary;
+}
 const paths = getPaths();
 const distribution = require('./core/lib/installation').distribution();
 if (process.platform === 'linux' && distribution.managed) {

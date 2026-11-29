@@ -72,6 +72,8 @@ dufs’u aynı komutla başlatmak için `bash scripts/start-rust-server.sh --wit
 
 Masaüstünün QR eşleştirmesini, çalışma alanı HTTP geçidini ve misafir paylaşımını Rust üzerinden denemek için `cargo build --release --locked --bin airdrop-share-gateway` çalıştır. Masaüstünü kaynak koddan başlatırken `AIRDROP_RUST_SHARE_GATEWAY_BIN` değerini derlenen ikilinin mutlak yoluna ayarla. Bu seçim yerel ağ ve HTTPS rölesi üzerinden kurulan oturumlarda geçerlidir. Misafir oturumu ve dosya akışları Rust sürecinde çalışır. Rust, misafirlerden gelen yüklemeleri her davet için oluşturulan ayrı klasöre kaydeder. Masaüstü arayüzü seçilen dosyaları Rust’a iletir ve dönen davetle QR kodunu oluşturur.
 
+Yerel bir Debian paketiyle Rust servislerini denemek için sırasıyla `npm run prepare-desktop -- --with-rust`, `npm run package --prefix desktop` ve `npm run package:deb` çalıştır. İlk komut sabitlenmiş Cargo bağımlılıklarıyla üç ikiliyi derleyip masaüstü paketinin `core/bin` dizinine hazırlar. Masaüstü paylaşım geçidini ve yönetilen HTTPS röle istemcisini otomatik kullanır. Paketin arka uç başlatıcısı yerel HTTP API’sini Rust ile çalıştırır. Rust, paketle gelen dufs sürecini de başlatıp kapatır. Standart `npm run prepare-desktop` bir sonraki derlemeyi mevcut paket düzenine hazırlar.
+
 | Bileşen | Rust'ta teslimat ve doğrulama |
 | --- | --- |
 | Yerel depolama ve servis | Yükleme ucu bağımsız Rust servisinde ve mevcut HTTP geçidinin isteğe bağlı yönlendirmesinde çalışıyor. Dosya gezgini uçlarını taşırken API yanıtlarını ve disk yerleşimini karşılaştır. Ardından clipboard, arşiv, misafir paylaşımı, bildirim ve bağlantı yönetimini taşı. |
