@@ -17,6 +17,12 @@ async function fixture(t) {
  t.after(()=>fs.rm(directory,{recursive:true,force:true}));
  await manage.initialize(paths);return {directory,home,paths};
 }
+async function rustDesktop(directory) {
+ const desktop=path.join(directory,'packaged desktop'), binaries=path.join(desktop,'resources/app/core/bin');
+ await fs.mkdir(binaries,{recursive:true});
+ await fs.copyFile(process.env.AIRDROP_TEST_RUST_WORKSPACE,path.join(binaries,'airdrop-workspace'));
+ return desktop;
+}
 test('setup preserves VAPID identity and permissions on repeated initialization',async t=>{
  const {paths}=await fixture(t);const identity=await fs.readFile(paths.env,'utf8');
  await manage.initialize(paths);assert.equal(await fs.readFile(paths.env,'utf8'),identity);
@@ -26,9 +32,7 @@ test('Rust setup initializes a private workspace once and retains legacy identit
   skip: !process.env.AIRDROP_TEST_RUST_WORKSPACE
 }, async t => {
  const {directory,home,paths}=await fixture(t);
- const desktop=path.join(directory,'packaged desktop'), binaries=path.join(desktop,'resources/app/core/bin');
- await fs.mkdir(binaries,{recursive:true});
- await fs.copyFile(process.env.AIRDROP_TEST_RUST_WORKSPACE,path.join(binaries,'airdrop-workspace'));
+ const desktop=await rustDesktop(directory);
  const before=await fs.readFile(paths.env);
  await manage.initialize({...paths,desktop});
  assert.deepEqual(await fs.readFile(paths.env),before);
@@ -57,6 +61,42 @@ test('Rust setup initializes a private workspace once and retains legacy identit
  await fs.symlink(paths.env,bad.env);
  await assert.rejects(manage.initialize(bad),/regular file/);
  assert.deepEqual(await fs.readFile(paths.env),before);
+});
+test('Rust managed registration preserves compatible ownership and protects other data roots', {
+  skip: !process.env.AIRDROP_TEST_RUST_WORKSPACE
+}, async t => {
+ const {directory,home,paths}=await fixture(t);
+ const desktop=await rustDesktop(directory);
+ const savedConfig=process.env.XDG_CONFIG_HOME;
+ process.env.XDG_CONFIG_HOME=path.join(directory,'user settings');
+ t.after(()=>{if(savedConfig===undefined)delete process.env.XDG_CONFIG_HOME;else process.env.XDG_CONFIG_HOME=savedConfig;});
+ const helper=path.join(home,'.local/bin/airdrop');
+ await fs.mkdir(path.dirname(helper),{recursive:true});
+ await fs.writeFile(helper,'owned helper');
+ const legacy=await manage.record(paths,[helper],'apt');
+ const runtimeFile=manage.runtimeConfig(home), markerFile=path.join(paths.root,'state/installation.json');
+
+ await Promise.all(Array.from({length:4},()=>manage.prepareManaged({...paths,desktop},'apt')));
+ const runtime=await fs.readFile(runtimeFile,'utf8'), marker=await fs.readFile(markerFile,'utf8');
+ assert.deepEqual(JSON.parse(runtime),{root:paths.root,source:'apt'});
+ const record=JSON.parse(marker);
+ assert.equal(record.schema,1);
+ assert.deepEqual(record.files[0],legacy.files[0]);
+ assert.deepEqual(await manage.matchingFiles(record,home),[helper,runtimeFile]);
+ assert.equal((await fs.stat(markerFile)).mode & 0o777,0o600);
+ assert.equal((await fs.stat(runtimeFile)).mode & 0o777,0o600);
+
+ await assert.rejects(manage.prepareManaged({...paths,desktop},'rpm'),/Installation source changed/);
+ const different={...getPaths({home,root:path.join(home,'different')}),desktop};
+ await assert.rejects(manage.prepareManaged(different,'apt'),/Another data root is configured/);
+ await assert.rejects(fs.access(different.env),{code:'ENOENT'});
+ assert.equal(await fs.readFile(markerFile,'utf8'),marker);
+ assert.equal(await fs.readFile(runtimeFile,'utf8'),runtime);
+
+ await manage.prepareManaged(different,'snap');
+ const sandbox=await manage.read(path.join(different.root,'state/installation.json'));
+ assert.deepEqual(sandbox,{schema:1,root:different.root,source:'snap',files:[]});
+ assert.equal(await fs.readFile(runtimeFile,'utf8'),runtime);
 });
 test('unsafe roots and symlink data roots are rejected',async t=>{
  const {directory,home,paths}=await fixture(t);

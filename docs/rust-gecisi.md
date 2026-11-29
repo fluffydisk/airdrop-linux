@@ -63,7 +63,7 @@ dufs’u aynı komutla başlatmak için `bash scripts/start-rust-server.sh --wit
 
 Önceden derlenmiş bir ikiliyi `airdrop-http --server` ile doğrudan çalıştırabilirsin. Bu kip ortam değişkenlerini ve `AIRDROP_ENV_FILE` veya varsayılan `config/server.env` dosyasını okur. `AIRDROP_RUST_HTTP_BIN` ile `npm start` da bu ikiliyi başlatabilir. Ayrı başlatılan bir Rust servisine bağlanmak için `AIRDROP_RUST_UPLOAD_PORT` mevcut seçenektir. Bu durumda Rust sürecine `AIRDROP_MAINTENANCE_ROOT` olarak geçidin kullandığı uygulama kökünü verirsen aynı güncelleme kilidini ve işlem kayıtlarını kullanır.
 
-Rust ile hazırlanan yönetilen paketin ilk çalıştırmasında Rust, ortak dosya ve ayar dizinlerini oluşturur. İlk VAPID anahtar çifti aynı `config/server.env` biçiminde kaydedilir. Var olan kimlik dosyası ve içindeki ayarlar sonraki başlangıçlarda korunur.
+Rust ile hazırlanan yönetilen paketin ilk çalıştırmasında Rust, ortak dosya ve ayar dizinlerini oluşturur. İlk VAPID anahtar çifti aynı `config/server.env` biçiminde kaydedilir. Var olan kimlik dosyası ve içindeki ayarlar sonraki başlangıçlarda korunur. Rust, `state/installation.json` sahiplik kaydını ve yerel dağıtımlarda kullanılan `runtime.json` ayarını mevcut biçimlerinde yazar. Kayıt başka bir veri dizinini veya dağıtım kaynağını gösteriyorsa hazırlık durur.
 
 ## HTTPS rölesi
 

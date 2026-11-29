@@ -9,7 +9,7 @@ process.env.AIRDROP_CODE_DIR = code;
 process.env.AIRDROP_INSTALL_MANIFEST = path.join(code, 'distribution.json');
 const { distribution } = require('../lib/installation');
 const { getPaths } = require('../lib/paths');
-const { initialize, record, available, read, runtimeConfig, saveRuntimeConfig } = require('../lib/manage');
+const { prepareManaged, available, read, runtimeConfig } = require('../lib/manage');
 const { bundledRustBinary } = require('../lib/rust-runtime');
 const dist = distribution();
 const version = require('../package.json').version;
@@ -41,7 +41,7 @@ async function prepare() {
   const marker = await read(path.join(paths.root,'state/installation.json'));
   if (marker && marker.source !== dist.source) throw new Error('Existing installation found. Run airdrop setup --migrate explicitly.');
   if (!marker && fs.existsSync(path.join(paths.root,'app/server'))) throw new Error('Existing script installation found. Migrate explicitly with airdrop setup --migrate.');
-  await initialize(paths); await record(paths, await saveRuntimeConfig(paths,dist.source), dist.source);
+  await prepareManaged(paths, dist.source);
 }
 async function backend() {
   await available(5000); await available(6001); await prepare();

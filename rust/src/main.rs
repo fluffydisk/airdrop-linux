@@ -310,6 +310,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let home = env::home_dir().ok_or("Could not determine the home directory")?;
         return Ok(airdrop_workspace::initialization::initialize(&root, &home)?);
     }
+    if command.as_deref() == Some(std::ffi::OsStr::new("prepare-managed"))
+        && matches!(args.len(), 2 | 3)
+    {
+        use airdrop_workspace::registration;
+        let root = PathBuf::from(args.next().expect("workspace root"));
+        let source = args
+            .next()
+            .and_then(|arg| arg.into_string().ok())
+            .ok_or("Unknown managed installation source")?;
+        let source = registration::Source::managed(&source)?;
+        let config = args.next().map(PathBuf::from);
+        let home = env::home_dir().ok_or("Could not determine the home directory")?;
+        return Ok(registration::prepare(
+            &root,
+            &home,
+            source,
+            config.as_deref(),
+        )?);
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("send-stdio")) && args.len() == 0 {
         return write_response(send(read_request()?)?);
     }

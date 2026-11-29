@@ -8,6 +8,7 @@ pub mod initialization;
 pub mod maintenance;
 pub mod notifications;
 pub mod push;
+pub mod registration;
 pub mod relay;
 pub mod relay_client;
 mod relay_protocol;

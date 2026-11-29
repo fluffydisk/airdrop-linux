@@ -15,6 +15,10 @@ use crate::Workspace;
 const PRIVATE: Mode = Mode::from_bits_truncate(0o700);
 
 pub fn initialize(root: &Path, home: &Path) -> io::Result<()> {
+    initialize_data(&data_root(root, home)?)
+}
+
+pub(crate) fn data_root(root: &Path, home: &Path) -> io::Result<Workspace> {
     let forbidden = [
         "/".into(),
         "/usr".into(),
@@ -36,12 +40,7 @@ pub fn initialize(root: &Path, home: &Path) -> io::Result<()> {
             "Refusing unsafe application root",
         ));
     }
-    let mut workspace = Workspace::open(Path::new("/"))?;
-    for part in root.components() {
-        if let Component::Normal(name) = part {
-            workspace = directory(&workspace, name)?;
-        }
-    }
+    let workspace = absolute_directory(root)?;
     match sys::statat(&workspace.directory, ".git", AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => {
             return Err(io::Error::new(
@@ -52,13 +51,36 @@ pub fn initialize(root: &Path, home: &Path) -> io::Result<()> {
         Err(rustix::io::Errno::NOENT) => {}
         Err(error) => return Err(error.into()),
     }
-    directory(&workspace, "files")?;
-    let config = directory(&workspace, "config")?;
-    directory(&directory(&workspace, "state")?, "push")?;
+    Ok(workspace)
+}
+
+pub(crate) fn initialize_data(workspace: &Workspace) -> io::Result<()> {
+    directory(workspace, "files")?;
+    let config = directory(workspace, "config")?;
+    directory(&directory(workspace, "state")?, "push")?;
     initialize_identity(&config)
 }
 
-fn directory(parent: &Workspace, name: impl rustix::path::Arg + Copy) -> io::Result<Workspace> {
+pub(crate) fn absolute_directory(path: &Path) -> io::Result<Workspace> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid application directory",
+        ));
+    }
+    let mut workspace = Workspace::open(Path::new("/"))?;
+    for part in path.components() {
+        if let Component::Normal(name) = part {
+            workspace = directory(&workspace, name)?;
+        }
+    }
+    Ok(workspace)
+}
+
+pub(crate) fn directory(
+    parent: &Workspace,
+    name: impl rustix::path::Arg + Copy,
+) -> io::Result<Workspace> {
     match sys::mkdirat(&parent.directory, name, PRIVATE) {
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(error) => return Err(error.into()),
