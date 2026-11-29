@@ -162,7 +162,7 @@ test('cancelled archive stream releases sources and subsequent downloads work', 
   assert.equal(await archive.file('next.txt').async('string'), 'next');
 });
 
-test('managed Rust gateway serves UI, forwards legacy URLs and delivers Web Push', {
+test('managed Rust gateway serves the core API, UI, legacy URLs and Web Push', {
   skip: !process.env.AIRDROP_TEST_RUST_HTTP, timeout: 10000
 }, async t => {
   const { execFileSync, spawn } = require('node:child_process');
@@ -341,6 +341,9 @@ test('managed Rust gateway serves UI, forwards legacy URLs and delivers Web Push
   await fs.unlink(path.join(root, 'state', 'update-lock.json'));
 
   const api = base + '/push';
+  const version = await fetch(api + '/version');
+  assert.equal(version.status, 200);
+  assert.deepEqual(await version.json(), { version: require('../package.json').version });
   const relay = { Host: 'workspace.example', Origin: 'https://workspace.example' };
   const relayHealth = headers => new Promise((resolve, reject) => {
     http.get(api + '/health', { headers }, incoming => {
@@ -444,4 +447,46 @@ test('managed Rust gateway serves UI, forwards legacy URLs and delivers Web Push
   assert.equal(down.status, 503);
   assert.deepEqual(await down.json(), { error: 'Shared files are temporarily unavailable' });
   await checkHealth(200, true);
+
+  const { gzipSync, deflateSync } = require('node:zlib');
+  const file = 'arşiv,not.txt';
+  const uploadUrl = api + '/files/' + encodeURIComponent(file);
+  const data = Buffer.from([0, 128, 255]);
+  const created = await fetch(uploadUrl, { method: 'PUT', body: data });
+  assert.equal(created.status, 201);
+  assert.deepEqual(await created.json(), { name: file, size: data.length });
+  const listing = await fetch(api + '/explorer/');
+  assert.equal(listing.status, 200);
+  assert.ok((await listing.json()).entries.some(entry => entry.name === file));
+  assert.equal((await fetch(api + '/files/bad%ZZ', { method: 'PUT', body: data })).status, 400);
+  const archive = (body, headers) => fetch(api + '/archive', { method: 'POST', body, headers });
+  const jsonHeaders = { 'Content-Type': 'application/json; charset=UTF-8' };
+  const selection = JSON.stringify({ files: [file] });
+  const preflight = JSON.stringify({ files: [file], validateOnly: true });
+  const verifyArchive = async response => {
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-disposition'), /^attachment; filename="airdrop-\d{8}-\d{6}\.zip"$/);
+    const zip = await JSZip.loadAsync(await response.arrayBuffer());
+    assert.deepEqual(await zip.file(file).async('nodebuffer'), data);
+  };
+  await verifyArchive(await archive(selection, jsonHeaders));
+  await verifyArchive(await archive(new URLSearchParams({ files: JSON.stringify([file]) })));
+  await verifyArchive(await archive(deflateSync(selection), { ...jsonHeaders, 'Content-Encoding': 'deflate' }));
+  assert.deepEqual(await (await archive(gzipSync(preflight), { ...jsonHeaders, 'Content-Encoding': 'gzip' })).json(), { ok: true });
+  assert.equal((await archive('invalid gzip', { ...jsonHeaders, 'Content-Encoding': 'gzip' })).status, 400);
+  assert.equal((await archive(gzipSync(' '.repeat(65537)), { ...jsonHeaders, 'Content-Encoding': 'gzip' })).status, 413);
+  assert.equal((await archive(selection, { ...jsonHeaders, 'Content-Encoding': 'br' })).status, 415);
+  for (const names of [[], [file, file], ['../outside']]) {
+    assert.equal((await archive(JSON.stringify({ files: names }), jsonHeaders)).status, 400);
+  }
+  assert.equal((await archive(JSON.stringify({ files: ['missing.txt'] }), jsonHeaders)).status, 404);
+  assert.equal((await fetch(uploadUrl, { method: 'PUT', headers: { Origin: 'https://other.example' }, body: data })).status, 403);
+  await fs.writeFile(path.join(root, 'state', 'update-lock.json'), '{}');
+  try {
+    assert.equal((await fetch(uploadUrl, { method: 'PUT', body: data })).status, 503);
+    assert.equal((await archive(selection, jsonHeaders)).status, 503);
+    assert.equal((await register(subscription('during-update'))).status, 503);
+  } finally {
+    await fs.unlink(path.join(root, 'state', 'update-lock.json'));
+  }
 });

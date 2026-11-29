@@ -23,6 +23,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
 
+#[path = "airdrop-http/public_api.rs"]
+mod public_api;
+
 struct Server {
     workspace: Arc<Workspace>,
     workspace_path: PathBuf,
@@ -186,7 +189,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .route("/internal/move", post(move_files))
             .route("/internal/copy", post(copy_files))
             .route("/internal/trash", post(trash_operation))
-            .route("/internal/subscriptions", post(subscription_operation))
             .route(
                 "/internal/clipboard",
                 get(clipboard_text)
@@ -242,35 +244,19 @@ async fn public_request(
         };
         return ui_assets::serve(root, request).await;
     }
-    let is_api = route.eq_ignore_ascii_case("push");
-    if !is_api
-        && path == "/.clipboard.txt"
+    if route.eq_ignore_ascii_case("push") {
+        return public_api::serve(state, &proxy, request).await;
+    }
+    if path == "/.clipboard.txt"
         && matches!(
             *request.method(),
             Method::GET | Method::HEAD | Method::PUT | Method::DELETE
         )
     {
-        if let Some(origin) = request.headers().get(header::ORIGIN) {
-            let origin = origin
-                .to_str()
-                .ok()
-                .and_then(|value| url::Url::parse(value).ok());
-            let host = request.headers().get(header::HOST);
-            if !origin.is_some_and(|origin| {
-                host.is_some_and(|host| {
-                    host == &origin[url::Position::BeforeHost..url::Position::AfterPort]
-                })
-            }) {
-                return problem(StatusCode::FORBIDDEN, "Origin not allowed");
-            }
+        if !origin_allowed(request.headers()) {
+            return problem(StatusCode::FORBIDDEN, "Origin not allowed");
         }
-        let workspace = Arc::clone(&state);
-        let current = tokio::task::spawn_blocking(move || {
-            workspace.workspace.check_path(&workspace.workspace_path)
-        })
-        .await
-        .is_ok_and(|result| result.is_ok());
-        if !current {
+        if !workspace_is_current(&state).await {
             return problem(StatusCode::SERVICE_UNAVAILABLE, "File workspace differs");
         }
         return clipboard_operation(state, request.method().clone(), request.into_body()).await;
@@ -278,24 +264,13 @@ async fn public_request(
     if path.is_empty() || !path.starts_with('/') {
         return problem(StatusCode::BAD_REQUEST, "Invalid request path");
     }
-    let lease = if !is_api && !matches!(*request.method(), Method::GET | Method::HEAD) {
-        let root = state.maintenance_root.clone();
-        match tokio::task::spawn_blocking(move || {
-            root.as_deref().map(maintenance::acquire).transpose()
-        })
-        .await
-        {
-            Ok(Ok(lease)) => lease.map(Arc::new),
-            Ok(Err(maintenance::AcquireError::Updating)) => {
-                return problem(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Airdrop is updating. Try again shortly.",
-                );
-            }
-            _ => return problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
-        }
-    } else {
+    let lease = if matches!(*request.method(), Method::GET | Method::HEAD) {
         None
+    } else {
+        match acquire_http_lease(&state).await {
+            Ok(lease) => lease.map(Arc::new),
+            Err(response) => return response,
+        }
     };
     if let Some(lease) = lease.clone() {
         let body = std::mem::take(request.body_mut());
@@ -304,7 +279,7 @@ async fn public_request(
             frame
         }));
     }
-    match proxy.forward(request, is_api).await {
+    match proxy.forward(request, false).await {
         Ok(response) if lease.is_none() => response,
         Ok(response) => response.map(|body| {
             Body::new(body.map_frame(move |frame| {
@@ -312,14 +287,48 @@ async fn public_request(
                 frame
             }))
         }),
-        Err(_) if is_api => problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Local workspace API is temporarily unavailable",
-        ),
         Err(_) => problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "Shared files are temporarily unavailable",
         ),
+    }
+}
+
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    headers.get_all(header::ORIGIN).iter().all(|origin| {
+        origin
+            .to_str()
+            .ok()
+            .and_then(|value| url::Url::parse(value).ok())
+            .is_some_and(|origin| {
+                headers.get(header::HOST).is_some_and(|host| {
+                    host == &origin[url::Position::BeforeHost..url::Position::AfterPort]
+                })
+            })
+    })
+}
+
+async fn workspace_is_current(state: &Arc<Server>) -> bool {
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || state.workspace.check_path(&state.workspace_path))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
+async fn acquire_http_lease(state: &Server) -> Result<Option<maintenance::Lease>, Response> {
+    let root = state.maintenance_root.clone();
+    match tokio::task::spawn_blocking(move || root.as_deref().map(maintenance::acquire).transpose())
+        .await
+    {
+        Ok(Ok(lease)) => Ok(lease),
+        Ok(Err(maintenance::AcquireError::Updating)) => Err(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Airdrop is updating. Try again shortly.",
+        )),
+        _ => Err(problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "File operation failed",
+        )),
     }
 }
 
@@ -337,6 +346,10 @@ async fn health(State(state): State<Arc<Server>>, headers: HeaderMap, uri: Uri) 
     if let Some(response) = reject_request(&state, &headers, &uri) {
         return response;
     }
+    health_response(state).await
+}
+
+async fn health_response(state: Arc<Server>) -> Response {
     let push = state
         .notification_task
         .as_ref()
@@ -369,6 +382,10 @@ async fn vapid_public_key_response(
     if let Some(response) = reject_request(&state, &headers, &uri) {
         return response;
     }
+    public_key_response(&state)
+}
+
+fn public_key_response(state: &Server) -> Response {
     (
         [(header::CACHE_CONTROL, "no-cache")],
         state.vapid_public_key.clone().unwrap_or_default(),
@@ -432,6 +449,16 @@ async fn upload(
     let name = parameters.remove("name").unwrap_or_default();
     let directory = parameters.remove("directory").unwrap_or_default();
     let explorer = uri.path().starts_with("/internal/explorer/");
+    upload_file(state, name, directory, explorer, body).await
+}
+
+async fn upload_file(
+    state: Arc<Server>,
+    name: String,
+    directory: String,
+    explorer: bool,
+    body: Body,
+) -> Response {
     let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -566,6 +593,14 @@ async fn download(
     let Ok(Json(request)) = request else {
         return problem(StatusCode::BAD_REQUEST, "Invalid download selection");
     };
+    download_files(state, request, None).await
+}
+
+async fn download_files(
+    state: Arc<Server>,
+    request: DownloadRequest,
+    lease: Option<maintenance::Lease>,
+) -> Response {
     let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -672,6 +707,7 @@ async fn download(
     let writer = SyncIoBridge::new(output);
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _lease = lease;
         archive::write(entries, writer).map_err(io::Error::other)
     });
     let stream = ReaderStream::new(input).chain(futures_util::stream::once(async move {
@@ -974,28 +1010,12 @@ async fn clipboard_operation(state: Arc<Server>, method: Method, body: Body) -> 
     }
 }
 
-#[derive(serde::Deserialize)]
-struct SubscriptionRequest {
-    subscription: serde_json::Value,
-}
-
-async fn subscription_operation(
-    State(state): State<Arc<Server>>,
-    headers: HeaderMap,
-    uri: Uri,
-    request: Result<Json<SubscriptionRequest>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    if let Some(response) = reject_request(&state, &headers, &uri) {
-        return response;
-    }
+async fn store_subscription(state: Arc<Server>, subscription: serde_json::Value) -> Response {
     let Some(store) = state.subscriptions.clone() else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "Push subscription store is unavailable",
         );
-    };
-    let Ok(Json(request)) = request else {
-        return problem(StatusCode::BAD_REQUEST, "Invalid push subscription");
     };
     let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
         return problem(
@@ -1008,13 +1028,13 @@ async fn subscription_operation(
         store
             .lock()
             .map_err(|_| io::Error::other("subscription lock poisoned"))?
-            .upsert(request.subscription)?;
+            .upsert(subscription)?;
         Ok(json!({ "ok": true }))
     })
     .await
     {
         Err(response) => response,
-        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Ok(result)) => (StatusCode::CREATED, Json(result)).into_response(),
         Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
             problem(StatusCode::BAD_REQUEST, "Invalid push subscription")
         }

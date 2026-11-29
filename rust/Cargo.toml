@@ -26,3 +26,5 @@ tower-http = { version = "0.6", default-features = false, features = ["fs"] }
 mime_guess = "2"
 httpdate = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+chrono = "0.4"
+flate2 = "1"

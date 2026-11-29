@@ -445,7 +445,7 @@ fn selection(paths: &[String]) -> io::Result<Vec<&str>> {
         .collect())
 }
 
-fn validate_name(name: &str) -> io::Result<()> {
+pub fn validate_name(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name == "ui"
         || name.starts_with('.')
