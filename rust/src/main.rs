@@ -305,6 +305,13 @@ fn write_response(result: impl Serialize) -> Result<(), Box<dyn std::error::Erro
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("update-transaction-stdio"))
+        && args.len() == 1
+    {
+        let root = PathBuf::from(args.next().expect("workspace root"));
+        let result = airdrop_workspace::update_transaction::execute(&root, read_request()?)?;
+        return write_response(result);
+    }
     let verify_update =
         command.as_deref() == Some(std::ffi::OsStr::new("verify-update-stdio")) && args.len() == 3;
     let prepare_update =

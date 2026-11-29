@@ -73,10 +73,24 @@ test('verified update replaces the complete app and preserves data and an old-ve
   const release = await updater.check('1.4.0', { fetcher, arch: 'x64' });
   const updates = [];
   const prepared = await updater.prepare(root, release, { fetcher, progress: fraction => updates.push(fraction) }); const calls = [];
+  if (process.env.AIRDROP_TEST_RUST_WORKSPACE) {
+    assert.equal(prepared.rustTransaction, true);
+    await fs.access(path.join(path.dirname(prepared.runner), 'bin/airdrop-workspace'));
+  }
   assert.equal(updates.at(-1), 1);
   assert.ok(updates.every((fraction, index) => fraction > (updates[index - 1] || 0) && fraction <= 1));
-  await updater.activate(root, prepared, { relaunch: false, control: async action => calls.push(action), health: async () => {} });
-  assert.deepEqual(calls, ['stop', 'start']);
+  await updater.activate(root, prepared, {
+    relaunch: false,
+    drain: async () => {
+      const marker = JSON.parse(await fs.readFile(updater.statePaths(root).marker, 'utf8'));
+      assert.equal(marker.pid, process.pid);
+      calls.push('drain');
+    },
+    onDrained: async () => calls.push('ready'),
+    control: async action => calls.push(action),
+    health: async () => calls.push('health')
+  });
+  assert.deepEqual(calls, ['drain', 'ready', 'stop', 'start', 'health']);
   assert.equal(JSON.parse(await fs.readFile(path.join(root, 'app/server/package.json'))).version, '1.5.0');
   assert.equal(await fs.readFile(path.join(root, 'files/user.txt'), 'utf8'), 'USER DATA');
   assert.equal(await fs.readFile(path.join(root, 'config/server.env'), 'utf8'), 'SECRET');
@@ -87,6 +101,7 @@ test('verified update replaces the complete app and preserves data and an old-ve
   assert.equal(await fs.readFile(path.join(root, 'app/ui/örnek.txt'), 'utf8'), 'Türkçe');
   assert.deepEqual(await fs.readdir(path.join(root, 'app/ui/empty')), []);
   await assert.rejects(fs.access(updater.statePaths(root).marker));
+  if (prepared.rustTransaction) assert.equal(await updater.recover(root), false);
 });
 test('invalid package length, checksums, ZIP entries and package versions never replace the app', async t => {
   for (const options of [{ corrupt: true }, { body: 'short' }, { body: 'oversize' }, { unsafe: true }, { symlink: true }, { packedVersion: '1.5.1' }]) {
@@ -110,11 +125,20 @@ test('health failure rolls back and denied authorization preserves the original 
 });
 test('recovery restores a backup after interruption between directory replacements', async t => {
   const root = await fixture(t); const id = crypto.randomUUID(); const stage = await fs.mkdtemp(path.join(root, '.app-update-'));
+  if (process.env.AIRDROP_TEST_RUST_WORKSPACE) {
+    const recovery = path.join(updater.statePaths(root).state, 'runner/bin');
+    await fs.mkdir(recovery, { recursive: true });
+    await fs.copyFile(process.env.AIRDROP_TEST_RUST_WORKSPACE, path.join(recovery, 'airdrop-workspace'));
+  }
   const backup = path.join(root, 'backups', `app-${id}`); await fs.mkdir(path.dirname(backup)); await fs.rename(path.join(root, 'app'), backup);
   await fs.mkdir(path.join(root, 'state/updates'), { recursive: true });
   await fs.writeFile(updater.statePaths(root).journal, JSON.stringify({ id, root, stage, backup, phase: 'stopped' }));
+  const calls = []; const control = async action => calls.push(action);
+  await fs.writeFile(updater.statePaths(root).marker, JSON.stringify({ pid: process.ppid }));
+  await assert.rejects(updater.recover(root, { control }), /already running/);
+  assert.deepEqual(calls, []);
   await fs.writeFile(updater.statePaths(root).marker, JSON.stringify({ pid: 2147483647 }));
-  const calls = []; assert.equal(await updater.recover(root, { control: async action => calls.push(action) }), true);
+  assert.equal(await updater.recover(root, { control }), true);
   assert.deepEqual(calls, ['stop', 'start']); assert.equal((await updater.readJournal(root)).phase, 'rolled-back');
   assert.equal(JSON.parse(await fs.readFile(path.join(root, 'app/server/package.json'))).version, '1.4.0');
 });
