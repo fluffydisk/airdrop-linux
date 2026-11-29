@@ -14,7 +14,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io-util", "rt"] }
-zip = { version = "8", default-features = false }
+zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 http-body-util = "0.1"
 base64 = "0.22"

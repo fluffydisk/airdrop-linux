@@ -74,7 +74,7 @@ Rust ile hazırlanan yönetilen paketin ilk çalıştırmasında Rust, ortak dos
 
 ## Uygulama içi güncelleme
 
-Rust ikilileriyle hazırlanan betik kurulumunda masaüstü süreci güncelleme paketinin HTTPS bağlantısını açar. Rust gelen baytları akış halinde yazar ve indirmenin boyutu ile SHA-256 değeri sürüm bildirimindekilerle eşleştiğinde paketi açma aşamasına verir. Paket yöneticisinin denetimindeki kurulumlar kendi güncelleme kaynaklarını kullanır.
+Rust ikilileriyle hazırlanan betik kurulumunda masaüstü süreci güncelleme paketinin HTTPS bağlantısını açar. Rust gelen baytları akış halinde yazar ve indirmenin boyutu ile SHA-256 değeri sürüm bildirimindekilerle eşleştiğinde arşivi açar. Yalnızca `app/` altındaki normal dosya ve dizinler açılır. Toplam açılan veri 2 GiB ile sınırlıdır. Gerekli uygulama dosyaları ve sürüm doğrulandıktan sonra hazırlanan dizin kurulum aşamasına verilir. Paket yöneticisinin denetimindeki kurulumlar kendi güncelleme kaynaklarını kullanır.
 
 ## Geçiş sırası
 

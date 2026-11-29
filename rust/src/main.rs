@@ -305,7 +305,11 @@ fn write_response(result: impl Serialize) -> Result<(), Box<dyn std::error::Erro
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
-    if command.as_deref() == Some(std::ffi::OsStr::new("verify-update-stdio")) && args.len() == 3 {
+    let verify_update =
+        command.as_deref() == Some(std::ffi::OsStr::new("verify-update-stdio")) && args.len() == 3;
+    let prepare_update =
+        command.as_deref() == Some(std::ffi::OsStr::new("prepare-update-stdio")) && args.len() == 4;
+    if verify_update || prepare_update {
         let stage = PathBuf::from(args.next().expect("update stage"));
         let size = args
             .next()
@@ -317,16 +321,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|arg| arg.into_string().ok())
             .ok_or("Invalid update package checksum")?;
         let mut output = io::stdout().lock();
-        airdrop_workspace::update_package::stage_verified(
-            &stage,
-            size,
-            &hash,
-            io::stdin().lock(),
-            |written| {
-                writeln!(output, "{written}")?;
-                output.flush()
-            },
-        )?;
+        let progress = |written| {
+            writeln!(output, "{written}")?;
+            output.flush()
+        };
+        let input = io::stdin().lock();
+        if prepare_update {
+            let version = args
+                .next()
+                .and_then(|arg| arg.into_string().ok())
+                .ok_or("Invalid release version")?;
+            airdrop_workspace::update_package::prepare(
+                &stage, size, &hash, &version, input, progress,
+            )?;
+        } else {
+            airdrop_workspace::update_package::stage_verified(
+                &stage, size, &hash, input, progress,
+            )?;
+        }
         return Ok(());
     }
     if command.as_deref() == Some(std::ffi::OsStr::new("initialize")) && args.len() == 1 {

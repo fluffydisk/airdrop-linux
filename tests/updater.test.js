@@ -23,11 +23,13 @@ async function fixture(t) {
   await fs.writeFile(path.join(root, 'state/runtime.json'), JSON.stringify({ node: process.execPath }));
   return root;
 }
-async function packageFixture(t, { corrupt = false, unsafe = false, body = 'normal' } = {}) {
+async function packageFixture(t, { corrupt = false, unsafe = false, symlink = false, packedVersion = '1.5.0', body = 'normal' } = {}) {
   const zip = new JSZip();
-  for (const [name, data] of Object.entries({ 'app/server/package.json': '{"version":"1.5.0"}', 'app/server/push-server.js': '// server', 'app/ui/index.html': 'new UI', 'app/desktop/Airdrop': 'binary' })) zip.file(name, data, { unixPermissions: name.endsWith('Airdrop') ? 0o100755 : 0o100644 });
+  for (const [name, data] of Object.entries({ 'app/server/package.json': JSON.stringify({version:packedVersion}), 'app/server/push-server.js': '// server', 'app/ui/index.html': 'new UI', 'app/ui/örnek.txt': 'Türkçe', 'app/desktop/Airdrop': 'binary' })) zip.file(name, data, { unixPermissions: name.endsWith('Airdrop') ? 0o100755 : 0o100644 });
+  zip.folder('app/ui/empty');
   if (unsafe) zip.file('app/../../outside', 'ESCAPE');
-  const bytes = await zip.generateAsync({ type: 'nodebuffer', platform: 'UNIX' });
+  if (symlink) zip.file('app/symlink', 'server/package.json', {unixPermissions:0o120777});
+  const bytes = await zip.generateAsync({ type: 'nodebuffer', platform: 'UNIX', compression: 'DEFLATE' });
   const name = 'airdrop-linux-x64-1.5.0.zip';
   const base = 'https://github.com/fluffydisk/airdrop-linux/releases/download/v1.5.0/';
   const manifest = { version: '1.5.0', minimumNode: '18.0.0', packages: { x64: { name, size: bytes.length, sha256: corrupt ? '0'.repeat(64) : crypto.createHash('sha256').update(bytes).digest('hex') } } };
@@ -81,14 +83,18 @@ test('verified update replaces the complete app and preserves data and an old-ve
   const journal = await updater.readJournal(root); assert.equal(journal.phase, 'complete');
   assert.equal(JSON.parse(await fs.readFile(path.join(journal.backup, 'server/package.json'))).version, '1.4.0');
   assert.equal((await fs.stat(path.join(root, 'app/desktop/Airdrop'))).mode & 0o777, 0o755);
+  assert.equal((await fs.stat(path.join(root, 'app/ui/index.html'))).mode & 0o777, 0o644);
+  assert.equal(await fs.readFile(path.join(root, 'app/ui/örnek.txt'), 'utf8'), 'Türkçe');
+  assert.deepEqual(await fs.readdir(path.join(root, 'app/ui/empty')), []);
   await assert.rejects(fs.access(updater.statePaths(root).marker));
 });
-test('invalid package length, checksums and unsafe ZIP entries never replace the app', async t => {
-  for (const options of [{ corrupt: true }, { body: 'short' }, { body: 'oversize' }, { unsafe: true }]) {
+test('invalid package length, checksums, ZIP entries and package versions never replace the app', async t => {
+  for (const options of [{ corrupt: true }, { body: 'short' }, { body: 'oversize' }, { unsafe: true }, { symlink: true }, { packedVersion: '1.5.1' }]) {
     const root = await fixture(t), { fetcher } = await packageFixture(t, options);
     const release = await updater.check('1.4.0', { fetcher, arch: 'x64' });
-    await assert.rejects(updater.prepare(root, release, { fetcher }), /size|checksum|Unsafe/);
+    await assert.rejects(updater.prepare(root, release, { fetcher }), /size|checksum|Unsafe|version does not match/);
     assert.equal(JSON.parse(await fs.readFile(path.join(root, 'app/server/package.json'))).version, '1.4.0');
+    await assert.rejects(fs.access(path.join(root, 'outside')), { code: 'ENOENT' });
     assert.equal((await fs.readdir(root)).some(name => name.startsWith('.app-update-')), false);
   }
 });
