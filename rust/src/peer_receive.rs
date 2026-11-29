@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{File, Permissions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -29,6 +29,16 @@ pub enum Request {
         stage: PathBuf,
         inbox: PathBuf,
     },
+}
+
+#[derive(Deserialize)]
+struct ChunkRequest {
+    directory: PathBuf,
+    id: String,
+    peer: String,
+    index: usize,
+    part: u64,
+    expected: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -124,6 +134,27 @@ pub fn execute(request: Request) -> Value {
         } => load(&directory, &id, &peer)
             .and_then(|(directory, transfer)| finish(&directory, transfer, index, &inbox, &stage)),
     };
+    response(result)
+}
+
+pub fn receive_chunk(mut input: impl BufRead) -> io::Result<Value> {
+    const METADATA_LIMIT: u64 = 16 * 1024;
+    let mut metadata = Vec::new();
+    input
+        .by_ref()
+        .take(METADATA_LIMIT)
+        .read_until(b'\n', &mut metadata)?;
+    if metadata.last() != Some(&b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid receive chunk metadata",
+        ));
+    }
+    let request: ChunkRequest = serde_json::from_slice(&metadata)?;
+    Ok(response(store_chunk(request, input)))
+}
+
+fn response(result: Result<Value>) -> Value {
     match result {
         Ok(data) => json!({ "data": data }),
         Err(error) => json!({ "error": error }),
@@ -195,6 +226,36 @@ fn read_chunk(
 
 fn matches_chunk(bytes: &[u8], length: u64, expected: &str) -> bool {
     bytes.len() as u64 == length && format!("{:x}", Sha256::digest(bytes)) == expected
+}
+
+fn store_chunk(request: ChunkRequest, input: impl Read) -> Result<Value> {
+    let (directory, mut transfer) = load(&request.directory, &request.id, &request.peer)?;
+    let file = transfer
+        .files
+        .get_mut(request.index)
+        .filter(|file| file.stored.is_none())
+        .ok_or_else(|| problem(400, "Invalid chunk"))?;
+    let length =
+        chunk_length(file.size, request.part).ok_or_else(|| problem(400, "Invalid chunk"))?;
+    let mut bytes = Vec::with_capacity((length + 1) as usize);
+    input.take(length + 1).read_to_end(&mut bytes)?;
+    if !matches_chunk(&bytes, length, &request.expected) {
+        return Err(problem(422, "Chunk integrity check failed"));
+    }
+
+    let path = directory.descriptor_path();
+    let mut chunk = tempfile::Builder::new()
+        .prefix(".receive-chunk-")
+        .permissions(Permissions::from_mode(0o600))
+        .tempfile_in(&path)?;
+    chunk.write_all(&bytes)?;
+    chunk.as_file().sync_all()?;
+    chunk
+        .persist(path.join(format!("{}-{}", request.index, request.part)))
+        .map_err(|error| error.error)?;
+    file.chunks.insert(request.part, request.expected);
+    save(&directory, &transfer)?;
+    Ok(json!({ "bytes": length }))
 }
 
 fn status(directory: &Workspace, transfer: Transfer) -> Result<Value> {

@@ -129,7 +129,8 @@ test('Rust manifest detects a source replaced after preparation and keeps retrie
 });
 test('chunk tampering, wrong peer, invalid metadata, disk full, concurrent writes and decline are explicit', async t => {
   const { a, b } = await fixture(t); await a.pair(b.id);
-  const id = '1'.repeat(32), files = [{ name: 'x', size: 3, hash: hash(Buffer.from('abc')) }];
+  const data = Buffer.from([0, 10, 255]);
+  const id = '1'.repeat(32), files = [{ name: 'x', size: data.length, hash: hash(data) }];
   await b.store.create(id, a.id, files, async () => true);
   await assert.rejects(b.store.chunk(id, a.id, 0, 0, Buffer.from('bad'), files[0].hash), /integrity/);
   await assert.rejects(b.store.read(id, 'other'), /another device/);
@@ -138,9 +139,12 @@ test('chunk tampering, wrong peer, invalid metadata, disk full, concurrent write
   await assert.rejects(b.store.create('3'.repeat(32), a.id, files, async () => false), /declined/);
   const statfs = fs.statfs; fs.statfs = async () => ({ bavail: 0, bsize: 1 });
   try { await assert.rejects(b.store.create('4'.repeat(32), a.id, files, async () => true), /disk space/); } finally { fs.statfs = statfs; }
-  const writes = await Promise.allSettled([b.store.chunk(id, a.id, 0, 0, Buffer.from('abc'), files[0].hash), b.store.chunk(id, a.id, 0, 0, Buffer.from('abc'), files[0].hash)]);
+  const writes = await Promise.allSettled([b.store.chunk(id, a.id, 0, 0, data, files[0].hash), b.store.chunk(id, a.id, 0, 0, data, files[0].hash)]);
   assert.equal(writes.filter(s => s.status === 'fulfilled').length, 1);
-  await fs.writeFile(path.join(b.store.location(id), '0-0'), 'bad');
+  await assert.rejects(b.store.chunk(id, a.id, 0, 0, Buffer.concat([data, data]), files[0].hash), { status: 422 });
+  const saved = path.join(b.store.location(id), '0-0');
+  assert.deepEqual(await fs.readFile(saved), data);
+  await fs.writeFile(saved, 'bad');
   await assert.rejects(b.store.finish(id, a.id, 0), /Stored chunk failed verification/);
   assert.deepEqual(await fs.readdir(b.store.inbox), []);
   await b.store.cancel(id, a.id); await assert.rejects(b.store.read(id, a.id), /cancelled/);

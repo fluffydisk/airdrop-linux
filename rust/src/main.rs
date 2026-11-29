@@ -319,6 +319,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if command.as_deref() == Some(std::ffi::OsStr::new("peer-receive-stdio")) && args.len() == 0 {
         return write_response(airdrop_workspace::peer_receive::execute(read_request()?));
     }
+    if command.as_deref() == Some(std::ffi::OsStr::new("peer-receive-chunk-stdio"))
+        && args.len() == 0
+    {
+        return write_response(airdrop_workspace::peer_receive::receive_chunk(
+            io::stdin().lock(),
+        )?);
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("update-transaction-stdio"))
         && args.len() == 1
     {
