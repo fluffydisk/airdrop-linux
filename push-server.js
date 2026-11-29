@@ -44,20 +44,15 @@ async function registerRustSubscription(root, port, subscription) {
   }
 }
 
-async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, download = false, staticAsset = false, method = req.method } = {}) {
+async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEntries, download = false, method = req.method } = {}) {
   const headers = root === null ? {} : { 'x-airdrop-workspace': await workspaceIdentity(root) };
   if (req.aborted || res.destroyed) return;
 
   if (payload) {
     headers['content-type'] = 'application/json';
     headers['content-length'] = payload.length;
-  } else if (!staticAsset && req.method === 'PUT' && req.headers['content-length'] !== undefined) {
+  } else if (req.method === 'PUT' && req.headers['content-length'] !== undefined) {
     headers['content-length'] = req.headers['content-length'];
-  }
-  if (staticAsset) {
-    for (const header of ['range', 'if-range', 'if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since']) {
-      if (req.headers[header] !== undefined) headers[header] = req.headers[header];
-    }
   }
   const upstream = http.request({
     hostname: '127.0.0.1', port, method,
@@ -83,9 +78,7 @@ async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEn
       return;
     }
     res.status(incoming.statusCode);
-    const responseHeaders = ['content-type', 'content-length', 'cache-control'];
-    if (staticAsset) responseHeaders.push('accept-ranges', 'content-range', 'last-modified', 'etag', 'location', 'allow');
-    for (const header of responseHeaders) {
+    for (const header of ['content-type', 'content-length', 'cache-control']) {
       if (incoming.headers[header] !== undefined) res.set(header, incoming.headers[header]);
     }
     incoming.pipe(res);
@@ -97,7 +90,7 @@ async function forwardRust(req, res, root, port, upstreamPath, { payload, sortEn
   });
   req.once('aborted', () => upstream.destroy());
   res.once('close', () => upstream.destroy());
-  if (!staticAsset && req.method === 'PUT') req.pipe(upstream);
+  if (req.method === 'PUT') req.pipe(upstream);
   else upstream.end(payload);
 }
 
@@ -348,10 +341,12 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
   return { app, scan, notifyAll, subscribe, close: () => { closed = true; clearInterval(timer); },
     getSubscriptions: () => [...subscriptions], idle: () => queue };
 }
-function startRustHttp(binary, directory, stateDir, maintenanceRoot, uiDir) {
+function startRustHttp(binary, directory, stateDir, maintenanceRoot, uiDir, apiPort) {
   const child = spawn(binary, [directory, '0', '--managed', stateDir], {
     stdio: ['pipe', 'pipe', 'inherit'], detached: true,
-    env: { ...process.env, AIRDROP_MAINTENANCE_ROOT: maintenanceRoot, AIRDROP_UI_DIR: uiDir }
+    env: { ...process.env, AIRDROP_MAINTENANCE_ROOT: maintenanceRoot, AIRDROP_UI_DIR: uiDir,
+      AIRDROP_GATEWAY_PORT: process.env.PORT || '6001', AIRDROP_GATEWAY_API_PORT: String(apiPort),
+      AIRDROP_FILE_PORT: process.env.AIRDROP_FILE_PORT || '5000' }
   });
   child.stdin.on('error', () => {});
   return new Promise((resolve, reject) => {
@@ -367,12 +362,14 @@ function startRustHttp(binary, directory, stateDir, maintenanceRoot, uiDir) {
       if (ready) return;
       output += chunk.toString('utf8');
       if (output.length > 256) return fail(Error('Invalid Rust file service startup response'));
-      if (!output.includes('\n')) return;
-      const match = /^Listening on http:\/\/127\.0\.0\.1:(\d{1,5})\r?\n$/.exec(output);
-      if (!match || !Number(match[1]) || Number(match[1]) > 65535) return fail(Error('Invalid Rust file service startup response'));
+      if (output.split('\n').length < 3) return;
+      const match = /^Listening on http:\/\/127\.0\.0\.1:(\d{1,5})\r?\nGateway on http:\/\/127\.0\.0\.1:(\d{1,5})\r?\n$/.exec(output);
+      if (!match || match.slice(1).some(port => !Number(port) || Number(port) > 65535)) {
+        return fail(Error('Invalid Rust file service startup response'));
+      }
       ready = true;
       clearTimeout(deadline);
-      resolve({ child, port: match[1] });
+      resolve({ child, port: match[1], gatewayPort: match[2] });
     });
   });
 }
@@ -390,29 +387,38 @@ async function main() {
   const stateDir = process.env.AIRDROP_STATE_DIR || getPaths().pushState;
   const maintenanceRoot = process.env.AIRDROP_HOME || path.dirname(watchDir);
   const uiDir = process.env.AIRDROP_UI_DIR || getPaths().ui;
-  let rust, service;
+  let rust, service, server;
   try {
+    let apiGateway;
     if (binary) {
       await fs.promises.mkdir(watchDir, { recursive: true });
       await fs.promises.mkdir(stateDir, { recursive: true, mode: 0o700 });
-      rust = await startRustHttp(binary, watchDir, stateDir, maintenanceRoot, uiDir);
+      apiGateway = express();
+      apiGateway.disable('x-powered-by');
+      server = await new Promise((resolve, reject) => {
+        const listener = apiGateway.listen(0, '127.0.0.1', () => resolve(listener));
+        listener.once('error', reject);
+      });
+      rust = await startRustHttp(binary, watchDir, stateDir, maintenanceRoot, uiDir, server.address().port);
     }
     const registerSubscription = rust && (subscription =>
       registerRustSubscription(watchDir, rust.port, subscription));
     service = createServer({ watchDir, stateDir, rustUploadPort: rust?.port, managedRustPort: rust?.port, registerSubscription, maintenanceRoot });
-    const { createGateway } = require('./lib/gateway');
-    const serveUi = rust && ((req, res, next) => {
-      const route = '/ui' + req.originalUrl.slice(req.baseUrl.length);
-      forwardRust(req, res, null, Number(rust.port), route, { staticAsset: true }).catch(next);
-    });
-    const gateway = createGateway({ api: service.app, uiDir, serveUi });
-    const server = gateway.listen(process.env.PORT || 6001, '127.0.0.1', () => console.log(`Airdrop API listening on localhost:${server.address().port}`));
+    if (rust) {
+      apiGateway.use('/push', service.app);
+      console.log(`Airdrop API listening on localhost:${rust.gatewayPort}`);
+    } else {
+      const { createGateway } = require('./lib/gateway');
+      const gateway = createGateway({ api: service.app, uiDir });
+      server = gateway.listen(process.env.PORT || 6001, '127.0.0.1', () => console.log(`Airdrop API listening on localhost:${server.address().port}`));
+    }
     let stopping = false;
     function shutdown() {
       if (stopping) return;
       stopping = true;
       service.close();
-      server.close(() => rust?.child.stdin.end());
+      if (rust) rust.child.stdin.end();
+      else server.close();
     }
     server.once('error', error => {
       console.error(error.message);
@@ -425,10 +431,12 @@ async function main() {
         process.exitCode = 1;
         shutdown();
       }
+      server.close();
     });
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);
   } catch (error) {
+    server?.close();
     service?.close();
     rust?.child.stdin.end();
     throw error;

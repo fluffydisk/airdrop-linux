@@ -24,7 +24,7 @@ pub async fn serve(root: PathBuf, mut request: Request) -> Response {
             .into_response();
     }
     let raw_path = request.uri().path();
-    let path = raw_path.strip_prefix("/ui").expect("UI route prefix");
+    let path = &raw_path[3..];
     let redirect = match request.uri().query() {
         Some(query) => format!("{raw_path}/?{query}"),
         None => format!("{raw_path}/"),

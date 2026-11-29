@@ -162,7 +162,7 @@ test('cancelled archive stream releases sources and subsequent downloads work', 
   assert.equal(await archive.file('next.txt').async('string'), 'next');
 });
 
-test('managed Rust serves UI assets and delivers stable files over HTTPS', {
+test('managed Rust gateway serves UI, forwards legacy URLs and delivers Web Push', {
   skip: !process.env.AIRDROP_TEST_RUST_HTTP, timeout: 10000
 }, async t => {
   const { execFileSync, spawn } = require('node:child_process');
@@ -221,13 +221,41 @@ test('managed Rust serves UI assets and delivers stable files over HTTPS', {
   await fs.writeFile(storeFile, JSON.stringify([
     subscription('renewed'), subscription('expired'), subscription('temporary'), { endpoint: 'invalid' }
   ]));
+  const legacyRequests = [];
+  const legacyFiles = new Map();
+  const fileServer = http.createServer(async (req, res) => {
+    legacyRequests.push({ url: req.url, method: req.method, host: req.headers.host });
+    if (req.method === 'PUT') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      legacyFiles.set(req.url, Buffer.concat(chunks));
+      res.writeHead(201).end();
+    } else if (req.method === 'DELETE') {
+      legacyFiles.delete(req.url);
+      res.writeHead(204).end();
+    } else {
+      const value = legacyFiles.get(req.url);
+      if (!value) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': value.length, Connection: 'x-hop-only', 'x-hop-only': 'private' });
+      res.end(value);
+    }
+  }).listen(0, '127.0.0.1');
+  await once(fileServer, 'listening');
+  t.after(() => {
+    fileServer.closeAllConnections();
+    return new Promise(resolve => fileServer.close(resolve));
+  });
   const { publicKey, privateKey } = generateVAPIDKeys();
   const subject = 'mailto:push@example.com';
   const child = spawn(process.execPath, [path.resolve(__dirname, '../push-server.js')], {
     env: { ...process.env, VAPID_PUBLIC_KEY: publicKey, VAPID_PRIVATE_KEY: privateKey,
       VAPID_CONTACT_EMAIL: subject, SSL_CERT_FILE: certificate,
       AIRDROP_RUST_HTTP_BIN: process.env.AIRDROP_TEST_RUST_HTTP, AIRDROP_RUST_UPLOAD_PORT: '',
-      WATCH_DIR: share, AIRDROP_STATE_DIR: root, AIRDROP_HOME: root, AIRDROP_UI_DIR: ui, PORT: '0' },
+      WATCH_DIR: share, AIRDROP_STATE_DIR: root, AIRDROP_HOME: root, AIRDROP_UI_DIR: ui,
+      AIRDROP_FILE_PORT: String(fileServer.address().port), PORT: '0' },
     stdio: ['ignore', 'pipe', 'inherit']
   });
   const exited = once(child, 'exit');
@@ -285,7 +313,43 @@ test('managed Rust serves UI assets and delivers stable files over HTTPS', {
   assert.equal(write.headers.get('allow'), 'GET, HEAD');
   assert.equal(await fs.readFile(path.join(ui, 'index.html'), 'utf8'), '<!doctype html><title>Airdrop</title>');
 
+  const legacyPath = '/Belgeler/%C3%BC.txt?download=1';
+  const legacyUrl = base + legacyPath;
+  const legacyBytes = Buffer.from([0, 128, 255, 2]);
+  const stream = Readable.from([legacyBytes.subarray(0, 2), legacyBytes.subarray(2)]);
+  const upload = await fetch(legacyUrl, { method: 'PUT', body: stream, duplex: 'half' });
+  assert.equal(upload.status, 201);
+  const downloaded = await fetch(legacyUrl);
+  assert.equal(downloaded.status, 200);
+  assert.equal(downloaded.headers.get('x-hop-only'), null);
+  assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), legacyBytes);
+  const legacyHead = await fetch(legacyUrl, { method: 'HEAD' });
+  assert.equal(legacyHead.headers.get('content-length'), String(legacyBytes.length));
+  assert.equal(await legacyHead.text(), '');
+  assert.equal((await fetch(legacyUrl, { method: 'DELETE' })).status, 204);
+  assert.equal((await fetch(legacyUrl)).status, 404);
+  assert.deepEqual(legacyRequests.slice(0, 5).map(request => [request.method, request.url]),
+    ['PUT', 'GET', 'HEAD', 'DELETE', 'GET'].map(method => [method, legacyPath]));
+  assert.ok(legacyRequests.every(request => request.host === '127.0.0.1:' + fileServer.address().port));
+  assert.equal((await fetch(base + '/.clipboard.txt', { method: 'PUT', body: 'pano' })).status, 201);
+  assert.equal(await (await fetch(base + '/.clipboard.txt')).text(), 'pano');
+  assert.equal((await fetch(base + '/.clipboard.txt', { method: 'PUT', headers: { Origin: 'https://other.invalid' }, body: 'bad' })).status, 403);
+  assert.ok(legacyRequests.every(request => request.url !== '/.clipboard.txt'));
+  await fs.writeFile(path.join(root, 'state', 'update-lock.json'), '{}');
+  assert.equal((await fetch(legacyUrl, { method: 'PUT', body: legacyBytes })).status, 503);
+  assert.equal(legacyRequests.length, 5);
+  await fs.unlink(path.join(root, 'state', 'update-lock.json'));
+
   const api = base + '/push';
+  const relay = { Host: 'workspace.example', Origin: 'https://workspace.example' };
+  const relayHealth = headers => new Promise((resolve, reject) => {
+    http.get(api + '/health', { headers }, incoming => {
+      incoming.resume();
+      resolve(incoming.statusCode);
+    }).on('error', reject);
+  });
+  assert.equal(await relayHealth(relay), 200);
+  assert.equal(await relayHealth({ ...relay, Origin: 'https://other.example' }), 403);
   const register = subscription => fetch(api + '/subscribe', {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify(subscription)
@@ -374,5 +438,10 @@ test('managed Rust serves UI assets and delivers stable files over HTTPS', {
     await fs.rm(share, { recursive: true, force: true });
     await fs.rename(movedShare, share);
   }
+  fileServer.closeAllConnections();
+  await new Promise(resolve => fileServer.close(resolve));
+  const down = await fetch(legacyUrl);
+  assert.equal(down.status, 503);
+  assert.deepEqual(await down.json(), { error: 'Shared files are temporarily unavailable' });
   await checkHealth(200, true);
 });

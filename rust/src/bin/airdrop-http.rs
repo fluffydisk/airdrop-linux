@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use airdrop_workspace::{
-    Workspace, archive, clipboard, maintenance, notifications, push, shared_path, subscriptions,
-    trash, ui_assets,
+    Workspace, archive, clipboard, gateway, maintenance, notifications, push, shared_path,
+    subscriptions, trash, ui_assets,
 };
 use axum::body::Body;
 use axum::extract::{Path, Request, State, rejection::PathRejection};
@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
+use http_body_util::BodyExt as _;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -131,21 +132,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vapid_public_key,
         notification_task: watcher.as_ref().map(tokio::task::JoinHandle::abort_handle),
     });
+    let public_gateway = if let Some(port) = std::env::var_os("AIRDROP_GATEWAY_PORT") {
+        if !managed {
+            return Err("The public gateway requires managed mode".into());
+        }
+        let port = port.to_str().ok_or("Invalid gateway port")?.parse()?;
+        let api_port = std::env::var("AIRDROP_GATEWAY_API_PORT")?.parse()?;
+        let file_port = std::env::var("AIRDROP_FILE_PORT")
+            .unwrap_or_else(|_| "5000".into())
+            .parse()?;
+        if api_port == 0 || file_port == 0 {
+            return Err("The gateway upstream ports must be nonzero".into());
+        }
+        let edge = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
+        if file_port == edge.local_addr()?.port() || file_port == listener.local_addr()?.port() {
+            return Err("The file server port must differ from the Rust listener ports".into());
+        }
+        Some((edge, Arc::new(gateway::Gateway::new(api_port, file_port))))
+    } else {
+        None
+    };
     let shutdown = if managed {
-        let (closed, shutdown) = tokio::sync::oneshot::channel();
+        let (closed, shutdown) = tokio::sync::watch::channel(());
         // The parent owns this pipe. EOF also arrives if it crashes or is killed.
         std::thread::Builder::new()
             .name("parent-lifetime".into())
             .spawn(move || {
                 let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-                let _ = closed.send(());
+                drop(closed);
             })?;
         Some(shutdown)
     } else {
         None
     };
     println!("Listening on {}", state.origin);
-    axum::serve(
+    if let Some((edge, _)) = &public_gateway {
+        println!("Gateway on http://{}", edge.local_addr()?);
+    }
+    let private_shutdown = shutdown.clone();
+    let private_server = axum::serve(
         listener,
         Router::new()
             .route("/ui", any(static_ui))
@@ -170,22 +195,132 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .route("/internal/folders", get(folders).post(folders))
             .route("/internal/folders/{directory}", get(folders).post(folders))
-            .with_state(state),
+            .with_state(Arc::clone(&state)),
     )
     .with_graceful_shutdown(async move {
-        match shutdown {
-            Some(closed) => {
-                let _ = closed.await;
-            }
-            None => std::future::pending().await,
-        }
+        wait_for_parent(private_shutdown).await;
         if let Some(watcher) = watcher {
             watcher.abort();
             let _ = watcher.await;
         }
-    })
-    .await?;
+    });
+    if let Some((edge, proxy)) = public_gateway {
+        let public_server = axum::serve(
+            edge,
+            Router::new()
+                .fallback(public_request)
+                .with_state((state, proxy)),
+        )
+        .with_graceful_shutdown(wait_for_parent(shutdown));
+        tokio::try_join!(async { private_server.await }, async {
+            public_server.await
+        })?;
+    } else {
+        private_server.await?;
+    }
     Ok(())
+}
+
+async fn wait_for_parent(shutdown: Option<tokio::sync::watch::Receiver<()>>) {
+    match shutdown {
+        Some(mut closed) => {
+            let _ = closed.changed().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn public_request(
+    State((state, proxy)): State<(Arc<Server>, Arc<gateway::Gateway>)>,
+    mut request: Request,
+) -> Response {
+    let path = request.uri().path();
+    let route = path.split('/').nth(1).unwrap_or_default();
+    if route.eq_ignore_ascii_case("ui") {
+        let Some(root) = state.ui_root.clone() else {
+            return problem(StatusCode::NOT_FOUND, "Application resource unavailable");
+        };
+        return ui_assets::serve(root, request).await;
+    }
+    let is_api = route.eq_ignore_ascii_case("push");
+    if !is_api
+        && path == "/.clipboard.txt"
+        && matches!(
+            *request.method(),
+            Method::GET | Method::HEAD | Method::PUT | Method::DELETE
+        )
+    {
+        if let Some(origin) = request.headers().get(header::ORIGIN) {
+            let origin = origin
+                .to_str()
+                .ok()
+                .and_then(|value| url::Url::parse(value).ok());
+            let host = request.headers().get(header::HOST);
+            if !origin.is_some_and(|origin| {
+                host.is_some_and(|host| {
+                    host == &origin[url::Position::BeforeHost..url::Position::AfterPort]
+                })
+            }) {
+                return problem(StatusCode::FORBIDDEN, "Origin not allowed");
+            }
+        }
+        let workspace = Arc::clone(&state);
+        let current = tokio::task::spawn_blocking(move || {
+            workspace.workspace.check_path(&workspace.workspace_path)
+        })
+        .await
+        .is_ok_and(|result| result.is_ok());
+        if !current {
+            return problem(StatusCode::SERVICE_UNAVAILABLE, "File workspace differs");
+        }
+        return clipboard_operation(state, request.method().clone(), request.into_body()).await;
+    }
+    if path.is_empty() || !path.starts_with('/') {
+        return problem(StatusCode::BAD_REQUEST, "Invalid request path");
+    }
+    let lease = if !is_api && !matches!(*request.method(), Method::GET | Method::HEAD) {
+        let root = state.maintenance_root.clone();
+        match tokio::task::spawn_blocking(move || {
+            root.as_deref().map(maintenance::acquire).transpose()
+        })
+        .await
+        {
+            Ok(Ok(lease)) => lease.map(Arc::new),
+            Ok(Err(maintenance::AcquireError::Updating)) => {
+                return problem(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Airdrop is updating. Try again shortly.",
+                );
+            }
+            _ => return problem(StatusCode::INTERNAL_SERVER_ERROR, "File operation failed"),
+        }
+    } else {
+        None
+    };
+    if let Some(lease) = lease.clone() {
+        let body = std::mem::take(request.body_mut());
+        *request.body_mut() = Body::new(body.map_frame(move |frame| {
+            let _ = &lease;
+            frame
+        }));
+    }
+    match proxy.forward(request, is_api).await {
+        Ok(response) if lease.is_none() => response,
+        Ok(response) => response.map(|body| {
+            Body::new(body.map_frame(move |frame| {
+                let _ = &lease;
+                frame
+            }))
+        }),
+        Err(_) if is_api => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Local workspace API is temporarily unavailable",
+        ),
+        Err(_) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Shared files are temporarily unavailable",
+        ),
+    }
 }
 
 async fn static_ui(State(state): State<Arc<Server>>, request: Request) -> Response {
@@ -757,6 +892,10 @@ async fn clipboard_text(
     if let Some(response) = reject_request(&state, &headers, &uri) {
         return response;
     }
+    clipboard_operation(state, method, body).await
+}
+
+async fn clipboard_operation(state: Arc<Server>, method: Method, body: Body) -> Response {
     let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
