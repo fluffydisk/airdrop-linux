@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
-use std::fs::Permissions;
+use std::fs::{File, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{self as sys, AtFlags};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{Workspace, transfer::MAX_PEER_TRANSFER_BYTES};
+use crate::{Workspace, numbered_name, transfer::MAX_PEER_TRANSFER_BYTES, validate_name};
 
 const CHUNK: u64 = 1024 * 1024;
 
@@ -20,30 +21,59 @@ pub enum Request {
         id: String,
         peer: String,
     },
-    Assemble {
+    Finish {
         directory: PathBuf,
         id: String,
         peer: String,
         index: usize,
         stage: PathBuf,
+        inbox: PathBuf,
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Transfer {
     id: String,
     peer: String,
     status: String,
     files: Vec<IncomingFile>,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct IncomingFile {
     name: String,
     size: u64,
     hash: String,
     chunks: BTreeMap<u64, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     stored: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reserved: Option<String>,
+    #[serde(
+        rename = "reservationIdentity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    reservation_identity: Option<FileIdentity>,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+struct FileIdentity {
+    device: String,
+    inode: String,
+}
+
+impl FileIdentity {
+    fn read(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            device: metadata.dev().to_string(),
+            inode: metadata.ino().to_string(),
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -84,19 +114,15 @@ pub fn execute(request: Request) -> Value {
             peer,
         } => load(&directory, &id, &peer)
             .and_then(|(directory, transfer)| status(&directory, transfer)),
-        Request::Assemble {
+        Request::Finish {
             directory,
             id,
             peer,
             index,
             stage,
-        } => load(&directory, &id, &peer).and_then(|(directory, transfer)| {
-            let file = transfer
-                .files
-                .get(index)
-                .ok_or_else(|| problem(400, "Invalid file"))?;
-            assemble(&directory, index, file, &stage).map(|()| Value::Null)
-        }),
+            inbox,
+        } => load(&directory, &id, &peer)
+            .and_then(|(directory, transfer)| finish(&directory, transfer, index, &inbox, &stage)),
     };
     match result {
         Ok(data) => json!({ "data": data }),
@@ -194,14 +220,222 @@ fn status(directory: &Workspace, transfer: Transfer) -> Result<Value> {
     Ok(json!({ "id": transfer.id, "status": transfer.status, "files": files }))
 }
 
-fn assemble(directory: &Workspace, index: usize, file: &IncomingFile, stage: &Path) -> Result<()> {
+fn finish(
+    directory: &Workspace,
+    mut transfer: Transfer,
+    index: usize,
+    inbox: &Path,
+    stage: &Path,
+) -> Result<Value> {
+    let Some(file) = transfer.files.get(index) else {
+        return Err(problem(400, "Invalid file"));
+    };
+    if let Some(name) = &file.stored {
+        return Ok(json!({ "name": name, "size": file.size, "hash": file.hash }));
+    }
+    validate_name(&file.name)?;
+    let name = file.name.clone();
+    let size = file.size;
+    let hash = file.hash.clone();
+    let reserved = file.reserved.clone();
+    let existing_identity = file.reservation_identity.clone();
+
+    let stage_name = stage
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|name| name.starts_with(".airdrop-receive-"));
+    let Some(stage_name) =
+        stage_name.filter(|_| inbox.is_absolute() && stage.parent() == Some(inbox))
+    else {
+        return Err(problem(400, "Invalid receive directory"));
+    };
+    let inbox = Workspace::open(inbox)?;
+    let stage = Workspace::open(&inbox.descriptor_path().join(stage_name))?;
+    let assembled = assemble(directory, index, file, &stage)?;
+    let identity = FileIdentity::read(&assembled)?;
+
+    let published = if let Some(reserved) = reserved {
+        if reserved.is_empty()
+            || reserved == "ui"
+            || reserved.starts_with('.')
+            || reserved.len() > 255
+            || reserved
+                .bytes()
+                .any(|byte| matches!(byte, b'/' | b'\\' | 0..=31 | 127))
+        {
+            return Err(problem(400, "Invalid reserved file name"));
+        }
+        if published_matches(&inbox, &reserved, size, &hash, existing_identity.as_ref())?
+            || (!entry_exists(&inbox, &reserved)?
+                && publish(
+                    directory,
+                    &mut transfer,
+                    index,
+                    &stage,
+                    &inbox,
+                    &reserved,
+                    &identity,
+                )?)
+        {
+            reserved
+        } else {
+            publish_numbered(
+                directory,
+                &mut transfer,
+                index,
+                &stage,
+                &inbox,
+                &name,
+                &identity,
+            )?
+        }
+    } else {
+        publish_numbered(
+            directory,
+            &mut transfer,
+            index,
+            &stage,
+            &inbox,
+            &name,
+            &identity,
+        )?
+    };
+    inbox.directory.sync_all()?;
+    let file = &mut transfer.files[index];
+    file.reserved = None;
+    file.reservation_identity = None;
+    file.stored = Some(published.clone());
+    transfer.status = if transfer.files.iter().all(|file| file.stored.is_some()) {
+        "complete"
+    } else {
+        "receiving"
+    }
+    .to_owned();
+    save(directory, &transfer)?;
+    for part in transfer.files[index].chunks.keys() {
+        match sys::unlinkat(
+            &directory.directory,
+            format!("{index}-{part}"),
+            AtFlags::empty(),
+        ) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+    }
+    Ok(json!({ "name": published, "size": size, "hash": hash }))
+}
+
+fn publish_numbered(
+    directory: &Workspace,
+    transfer: &mut Transfer,
+    index: usize,
+    stage: &Workspace,
+    inbox: &Workspace,
+    name: &str,
+    identity: &FileIdentity,
+) -> Result<String> {
+    for count in 0..=u32::MAX {
+        let candidate = numbered_name(name, count);
+        if entry_exists(inbox, &candidate)? {
+            continue;
+        }
+        if publish(
+            directory, transfer, index, stage, inbox, &candidate, identity,
+        )? {
+            return Ok(candidate);
+        }
+    }
+    Err(problem(409, "No available file name"))
+}
+
+fn publish(
+    directory: &Workspace,
+    transfer: &mut Transfer,
+    index: usize,
+    stage: &Workspace,
+    inbox: &Workspace,
+    name: &str,
+    identity: &FileIdentity,
+) -> Result<bool> {
+    // Record the exact inode before linking so an interrupted transfer can
+    // recognize its own file without claiming a pre-existing identical copy.
+    let file = &mut transfer.files[index];
+    file.reserved = Some(name.to_owned());
+    file.reservation_identity = Some(identity.clone());
+    save(directory, transfer)?;
+    match sys::linkat(
+        &stage.directory,
+        "assembled",
+        &inbox.directory,
+        name,
+        AtFlags::empty(),
+    ) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::EXIST) => Ok(false),
+        Err(error) => Err(io::Error::from(error).into()),
+    }
+}
+
+fn entry_exists(inbox: &Workspace, name: &str) -> io::Result<bool> {
+    match sys::statat(&inbox.directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn published_matches(
+    inbox: &Workspace,
+    name: &str,
+    size: u64,
+    hash: &str,
+    identity: Option<&FileIdentity>,
+) -> io::Result<bool> {
+    let file = match inbox.open_regular_file(name) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::IsADirectory | io::ErrorKind::InvalidInput
+            ) || error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() != size
+        || (identity.is_some() && identity != Some(&FileIdentity::read(&file)?))
+    {
+        return Ok(false);
+    }
+    let mut digest = Sha256::new();
+    let read = io::copy(&mut file.take(size + 1), &mut digest)?;
+    Ok(read == size && format!("{:x}", digest.finalize()) == hash)
+}
+
+fn save(directory: &Workspace, transfer: &Transfer) -> io::Result<()> {
+    let path = directory.descriptor_path();
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".receive-state-")
+        .permissions(Permissions::from_mode(0o600))
+        .tempfile_in(&path)?;
+    serde_json::to_writer(&mut temporary, transfer)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path.join("state.json"))
+        .map_err(|error| error.error)?;
+    directory.directory.sync_all()
+}
+
+fn assemble(
+    directory: &Workspace,
+    index: usize,
+    file: &IncomingFile,
+    stage: &Workspace,
+) -> Result<File> {
     if file.size > MAX_PEER_TRANSFER_BYTES {
         return Err(problem(413, "A transfer must be at most 64 GiB"));
     }
-    if !stage.is_absolute() {
-        return Err(problem(400, "Invalid receive directory"));
-    }
-    let stage = Workspace::open(stage)?;
     let stage_path = stage.descriptor_path();
     let mut output = tempfile::Builder::new()
         .prefix(".assembled-")
@@ -235,8 +469,7 @@ fn assemble(directory: &Workspace, index: usize, file: &IncomingFile, stage: &Pa
         return Err(problem(422, "File integrity check failed"));
     }
     output.as_file().sync_all()?;
-    output
+    Ok(output
         .persist_noclobber(stage_path.join("assembled"))
-        .map_err(|error| error.error)?;
-    Ok(())
+        .map_err(|error| error.error)?)
 }

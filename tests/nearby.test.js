@@ -222,6 +222,35 @@ test('cancelled finalization never publishes a file and orphan creation journals
   assert.deepEqual(await fs.readdir(b.store.inbox), []);
   await b.store.finish(id, a.id, 0); assert.equal((await b.store.history())[0].status, 'complete');
 });
+test('Rust publication recovers a committed reservation and preserves unrelated contents', {
+  skip: !process.env.AIRDROP_TEST_RUST_WORKSPACE
+}, async t => {
+  const { a, b } = await fixture(t);
+  const data = Buffer.from('verified payload'), sha256 = hash(data);
+  for (const [digit, name, previous, expected] of [
+    ['1', 'committed.txt', 'matching', 'committed.txt'],
+    ['2', 'legacy.txt', 'legacy', 'legacy.txt'],
+    ['3', 'collision.txt', 'unrelated', 'collision (1).txt'],
+  ]) {
+    const id = digit.repeat(32), inboxFile = path.join(b.store.inbox, name);
+    await b.store.create(id, a.id, [{ name, size: data.length, hash: sha256 }], async () => true);
+    await b.store.chunk(id, a.id, 0, 0, data, sha256);
+    await fs.writeFile(inboxFile, data);
+    const inode = await fs.stat(inboxFile, { bigint: true });
+    const journal = await b.store.read(id, a.id);
+    journal.files[0].reserved = name;
+    if (previous !== 'legacy') journal.files[0].reservationIdentity = {
+      device: String(inode.dev), inode: String(previous === 'matching' ? inode.ino : inode.ino + 1n)
+    };
+    await b.store.save(journal);
+    assert.deepEqual(await b.store.finish(id, a.id, 0), { name: expected, size: data.length, hash: sha256 });
+    assert.equal((await fs.stat(inboxFile, { bigint: true })).ino, inode.ino);
+    assert.deepEqual(await fs.readFile(path.join(b.store.inbox, expected)), data);
+    assert.deepEqual(await fs.readdir(b.store.location(id)), ['state.json']);
+    assert.equal((await b.store.read(id, a.id)).files[0].reservationIdentity, undefined);
+  }
+  assert.deepEqual((await fs.readdir(b.store.inbox)).sort(), ['collision (1).txt', 'collision.txt', 'committed.txt', 'legacy.txt']);
+});
 test('native sends and receives participate in the existing update maintenance boundary', async t => {
   const { a, b, root } = await fixture(t); await a.pair(b.id);
   const source = path.join(root, 'during-update'); await fs.writeFile(source, 'payload');

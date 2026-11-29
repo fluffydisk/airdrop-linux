@@ -80,7 +80,7 @@ Rust, kurulum sırasında güncelleme kilidini ve işlem günlüğünü yazar, �
 
 ## Linux cihazlar arası aktarım
 
-Rust ikilileriyle hazırlanan masaüstünde alıcı, kesilmiş aktarımın diskteki parçalarını Rust ile yeniden doğrular. Son dosya yazılırken her parçanın boyutu ve SHA-256 değeri kontrol edilir. Rust aynı akışta dosyanın tamamının SHA-256 değerini hesaplar. Doğrulanan dosyayı alım klasörüne yayımlamak için mevcut aktarım günlüğü ve dosya adı kuralları kullanılır.
+Rust ikilileriyle hazırlanan masaüstünde alıcı, kesilmiş aktarımın diskteki parçalarını Rust ile yeniden doğrular. Son dosya yazılırken her parçanın boyutu ve SHA-256 değeri kontrol edilir. Rust aynı akışta dosyanın tamamının SHA-256 değerini hesaplar. Doğrulanan dosyayı mevcut dosyalara dokunmadan alım klasörüne yerleştirir ve aktarım günlüğünü günceller. İşlem dosya yerleştikten sonra kesilirse sonraki deneme, günlüğe kaydedilen dosya kimliği ve SHA-256 değeriyle aynı dosyayı tanır.
 
 Gönderen, dosya listesini, boyutları ve SHA-256 değerlerini Rust’ta hazırlar. Gönderimden önce ve son doğrulama isteğinden hemen önce dosya kimliği kontrol edilir. Dosya değişirse aktarım durur. Önceki aktarımı sürdürmek için dosya listesi ile içerik özetleri aktarım günlüğündekilerle eşleşmelidir.
 
