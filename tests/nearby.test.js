@@ -82,16 +82,26 @@ test('two independent TLS instances pair, transfer Unicode/empty/duplicate files
   const savedTrust = JSON.parse(await fs.readFile(path.join(a.directory, 'trusted.json'), 'utf8'));
   assert.deepEqual(savedTrust.trusted[b.id], a.settings.trusted[b.id]);
   assert.equal(savedTrust.trusted[b.id].autoAccept, false);
+  const listener = b.server;
+  await b.configure({ name: 'Bob on LAN' });
+  assert.equal(b.server, listener);
+  assert.deepEqual(await a.request(a.peers.get(b.id), '/hello'), { id: b.id, name: 'Bob on LAN', protocol: 1 });
   const source = path.join(root, 'hello ü.txt'); await fs.writeFile(source, crypto.randomBytes(CHUNK + 17));
   const empty = path.join(root, 'empty'); await fs.writeFile(empty, '');
   const result = await a.send(b.id, [source, empty, source]);
   assert.equal(result.status, 'complete', result.error);
+  const status = await a.request(a.peers.get(b.id), '/transfers/' + result.id);
+  assert.equal(status.status, 'complete');
+  assert.equal(status.files[0].stored, 'hello ü.txt');
+  await assert.rejects(a.request(a.peers.get(b.id), '/transfers/' + '0'.repeat(32)), { status: 404 });
   const inbox = await fs.readdir(b.store.inbox); assert.equal(inbox.length, 3); assert.ok(inbox.includes('hello ü (1).txt'));
   assert.deepEqual(await fs.readFile(path.join(b.store.inbox, 'hello ü.txt')), await fs.readFile(source));
   const id = b.id; await b.stop(); await b.initialize(); connect();
   assert.equal(b.id, id); assert.ok(b.settings.trusted[a.id]); assert.equal(b.settings.trusted[a.id].autoAccept, false);
   assert.equal((await a.snapshot()).outgoing[0].sources, undefined);
   assert.equal((await b.store.history())[0].status, 'complete');
+  await b.configure({ id: a.id, forget: true });
+  await assert.rejects(a.request(a.peers.get(b.id), '/transfers/' + result.id), { status: 403 });
   await a.configure({ id: b.id, forget: true }); await assert.rejects(a.send(b.id, [source]), /Pair/);
 });
 test('decline and unpaired devices cannot create transfers; certificate mismatch is rejected', async t => {
@@ -114,6 +124,7 @@ test('decline and unpaired devices cannot create transfers; certificate mismatch
   assert.equal(await status('/hello', { 'x-airdrop-nearby-peer': a.id }), 403);
   assert.equal(await status('/hello', { Origin: 'https://example.org' }, a.identity), 403);
   b.settings.trusted[b.id] = { name: 'Bob' };
+  await b.saveSettings();
   assert.equal(await status('/transfers/' + 'a'.repeat(32), { 'x-airdrop-nearby-peer': b.id }, a.identity), 403);
   assert.deepEqual(await fs.readdir(path.join(root, 'Bob', 'incoming')), []);
 });

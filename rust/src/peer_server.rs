@@ -7,12 +7,13 @@ use std::time::Duration;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap};
-use hyper::{Request, Response, StatusCode, client, server, service::service_fn};
+use hyper::{Method, Request, Response, StatusCode, client, server, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, UnixStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::{
@@ -25,7 +26,10 @@ use tokio_rustls::rustls::{
         danger::{ClientCertVerified, ClientCertVerifier},
     },
 };
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
+
+use crate::{Workspace, peer_profile, peer_receive};
 
 const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
 
@@ -36,6 +40,104 @@ struct Config {
     cert: String,
     key: String,
     bridge: PathBuf,
+    profile: PathBuf,
+    name: String,
+}
+
+struct Nearby {
+    bridge: PathBuf,
+    profile: Workspace,
+    name: String,
+    id: String,
+    requests: Semaphore,
+}
+
+impl Nearby {
+    async fn respond(
+        self: &Arc<Self>,
+        request: Request<Incoming>,
+        peer: Option<&str>,
+    ) -> Response<Full<Bytes>> {
+        let Some(peer) = peer.filter(|_| !request.headers().contains_key(header::ORIGIN)) else {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "Native device authentication required",
+            );
+        };
+        let Ok(_permit) = self.requests.try_acquire() else {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Device is busy. Retry shortly.",
+            );
+        };
+        if request.method() == Method::GET
+            && let Some(path) = request.uri().path_and_query().map(|path| path.as_str())
+            && (path == "/hello" || transfer_id(path).is_some())
+        {
+            let app = Arc::clone(self);
+            let path = path.to_owned();
+            let peer = peer.to_owned();
+            let cancellation = CancellationToken::new();
+            let _cancel_on_close = cancellation.clone().drop_guard();
+            return tokio::task::spawn_blocking(move || app.query(&path, &peer, &cancellation))
+                .await
+                .unwrap_or_else(|_| {
+                    error_response(StatusCode::INTERNAL_SERVER_ERROR, "Nearby query failed")
+                });
+        }
+        forward(request, &self.bridge, peer)
+            .await
+            .unwrap_or_else(|_| {
+                error_response(StatusCode::BAD_GATEWAY, "Nearby service unavailable")
+            })
+    }
+
+    fn query(
+        &self,
+        path: &str,
+        peer: &str,
+        cancellation: &CancellationToken,
+    ) -> Response<Full<Bytes>> {
+        let settings = match peer_profile::read_settings(&self.profile) {
+            Ok(settings) => settings.unwrap_or(Value::Null),
+            Err(_) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not read Nearby settings",
+                );
+            }
+        };
+        if path == "/hello" {
+            let name = settings["name"].as_str().unwrap_or(&self.name);
+            return json_response(
+                StatusCode::OK,
+                json!({ "id": self.id, "name": name, "protocol": 1 }),
+            );
+        }
+        if !settings["trusted"][peer].is_object() {
+            return error_response(StatusCode::FORBIDDEN, "Pair this device first");
+        }
+        let Some(id) = transfer_id(path) else {
+            return error_response(StatusCode::NOT_FOUND, "Unknown device operation");
+        };
+        let directory = self.profile.descriptor_path().join("incoming");
+        match peer_receive::query_status(&directory, id, peer, Some(cancellation)) {
+            Ok(status) => json_response(StatusCode::OK, status),
+            Err(error) => error_response(
+                StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                &error.message,
+            ),
+        }
+    }
+}
+
+fn transfer_id(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/transfers/")?;
+    (id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(id)
 }
 
 #[derive(Debug)]
@@ -99,6 +201,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let verifier = Arc::new(PeerCertificates(provider.signature_verification_algorithms));
     let certs =
         rustls_pemfile::certs(&mut Cursor::new(config.cert)).collect::<io::Result<Vec<_>>>()?;
+    let certificate = certs.first().ok_or("Missing Nearby device certificate")?;
+    let app = Arc::new(Nearby {
+        bridge: config.bridge,
+        profile: Workspace::open(&config.profile)?,
+        name: config.name,
+        id: format!("{:x}", Sha256::digest(certificate.as_ref())),
+        requests: Semaphore::new(8),
+    });
     let key = rustls_pemfile::private_key(&mut Cursor::new(config.key))?
         .ok_or("Missing Nearby private key")?;
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
@@ -120,7 +230,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     writeln!(io::stdout().lock(), "{}", listener.local_addr()?.port())?;
     io::stdout().lock().flush()?;
-    let mut shutdown = tokio::task::spawn_blocking(|| io::stdin().read(&mut [0; 1]));
+    let (stop, mut shutdown) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = io::stdin().read(&mut [0; 1]);
+        let _ = stop.send(());
+    });
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -129,18 +243,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             accepted = listener.accept(), if connections.len() < 64 => {
                 let (socket, _) = accepted?;
                 let acceptor = acceptor.clone();
-                let bridge = config.bridge.clone();
+                let app = Arc::clone(&app);
                 connections.spawn(async move {
                     let Ok(Ok(socket)) = tokio::time::timeout(HANDSHAKE_TIME, acceptor.accept(socket)).await else { return };
                     let peer = socket.get_ref().1.peer_certificates().and_then(|certs| certs.first())
                         .map(|cert| format!("{:x}", Sha256::digest(cert.as_ref())));
-                    let service = service_fn(|request| async {
-                        let response = match &peer {
-                            Some(peer) if !request.headers().contains_key(header::ORIGIN) =>
-                                forward(request, &bridge, peer).await.unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "Nearby service unavailable")),
-                            _ => error_response(StatusCode::FORBIDDEN, "Native device authentication required"),
-                        };
-                        Ok::<_, Infallible>(response)
+                    let service = service_fn(move |request| {
+                        let app = Arc::clone(&app);
+                        let peer = peer.clone();
+                        async move { Ok::<_, Infallible>(app.respond(request, peer.as_deref()).await) }
                     });
                     let _ = server::conn::http1::Builder::new()
                         .timer(TokioTimer::new())
@@ -217,9 +328,11 @@ fn reply_headers() -> HeaderMap {
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::from(
-        json!({ "error": message }).to_string(),
-    )));
+    json_response(status, json!({ "error": message }))
+}
+
+fn json_response(status: StatusCode, value: Value) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(value.to_string())));
     *response.status_mut() = status;
     *response.headers_mut() = reply_headers();
     response

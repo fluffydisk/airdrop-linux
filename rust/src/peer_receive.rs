@@ -9,6 +9,7 @@ use rustix::fs::{self as sys, AtFlags, FlockOperation, Mode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     Workspace, numbered_name,
@@ -113,9 +114,9 @@ impl FileIdentity {
 }
 
 #[derive(Serialize)]
-struct PeerError {
-    status: u16,
-    message: String,
+pub(crate) struct PeerError {
+    pub(crate) status: u16,
+    pub(crate) message: String,
 }
 
 type Result<T> = std::result::Result<T, PeerError>;
@@ -156,8 +157,7 @@ pub fn execute(request: Request) -> Value {
             directory,
             id,
             peer,
-        } => load(&directory, &id, &peer)
-            .and_then(|(directory, transfer)| status(&directory, transfer)),
+        } => query_status(&directory, &id, &peer, None),
         Request::Cancel {
             directory,
             id,
@@ -259,7 +259,7 @@ fn offer(
             if !unchanged {
                 return Err(problem(409, "Transfer contents changed"));
             }
-            return status(&directory, existing);
+            return status(&directory, existing, None);
         }
         Err(error) if error.status == 404 => {}
         Err(error) => return Err(error),
@@ -307,7 +307,7 @@ fn offer(
     };
     save(&directory, &transfer)?;
     root.directory.sync_all()?;
-    status(&directory, transfer)
+    status(&directory, transfer, None)
 }
 
 fn check_space(journal: &Workspace, inbox: &Workspace, size: u64) -> Result<()> {
@@ -498,13 +498,30 @@ fn store_chunk(request: ChunkRequest, input: impl Read) -> Result<Value> {
     Ok(json!({ "bytes": length }))
 }
 
-fn status(directory: &Workspace, transfer: Transfer) -> Result<Value> {
+pub(crate) fn query_status(
+    directory: &Path,
+    id: &str,
+    peer: &str,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Value> {
+    let (directory, transfer) = load(directory, id, peer)?;
+    status(&directory, transfer, cancellation)
+}
+
+fn status(
+    directory: &Workspace,
+    transfer: Transfer,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Value> {
     let mut files = Vec::with_capacity(transfer.files.len());
     let mut buffer = Vec::new();
     for (index, file) in transfer.files.into_iter().enumerate() {
         let mut verified = Vec::new();
         if file.stored.is_none() {
             for (part, expected) in file.chunks {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(problem(503, "Status query interrupted"));
+                }
                 let Some(length) = chunk_length(file.size, part) else {
                     continue;
                 };

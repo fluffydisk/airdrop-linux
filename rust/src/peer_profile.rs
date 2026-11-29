@@ -90,8 +90,7 @@ pub fn execute(request: Request) -> io::Result<Value> {
             }
             let id = format!("{:x}", Sha256::digest(certificate.to_der()?));
             let mut data = json!({ "identity": identity, "id": id });
-            if let Some(settings) = read::<Value>(&profile, TRUSTED, SETTINGS_LIMIT)? {
-                check_settings(&settings)?;
+            if let Some(settings) = read_settings(&profile)? {
                 data["settings"] = settings;
             }
             Ok(data)
@@ -174,6 +173,14 @@ pub fn execute(request: Request) -> io::Result<Value> {
             Ok(Value::Null)
         }
     }
+}
+
+pub(crate) fn read_settings(profile: &Workspace) -> io::Result<Option<Value>> {
+    let settings = read::<Value>(profile, TRUSTED, SETTINGS_LIMIT)?;
+    if let Some(settings) = &settings {
+        check_settings(settings)?;
+    }
+    Ok(settings)
 }
 
 fn check_fingerprint(value: &str) -> io::Result<()> {

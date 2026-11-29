@@ -86,6 +86,8 @@ Rust ikilileriyle hazırlanan masaüstünün giden HTTPS istekleri Rust üzerind
 
 Gelen HTTPS bağlantılarını Rust kabul eder ve istemcinin sertifikaya ait özel anahtarı kullandığını TLS üzerinden doğrular. Rust, sertifikanın parmak izini masaüstünün eşleştirme ve aktarım akışına özel bir Unix soketi üzerinden iletir.
 
+Rust, cihaz tanıtımı ve aktarım durumu sorgularını doğrudan yanıtlar. Durum sorgusu sırasında eşleştirme kaydı ve aktarımın hangi cihaza ait olduğu denetlenir. Bir cihaz unutulduğunda sonraki durum sorguları reddedilir.
+
 Rust, iki cihazın sertifika parmak izinden eşleştirme kodunu üretir. Masaüstünde onay verildikten sonra güven kaydı Rust tarafından mevcut `trusted.json` dosyasına yazılır. Yeni eşleştirilen cihaz için otomatik kabul kapalı başlar.
 
 Rust, yeni bir aktarım için geçici parçaları tutan dosya sistemi ile alım klasörünün boş alanını kontrol eder. İkisi aynı dosya sistemindeyse, parçalar ve tamamlanan dosya bir süre birlikte diskte kaldığı için iki kopyaya yetecek alan gerekir.
