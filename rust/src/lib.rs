@@ -9,6 +9,7 @@ pub mod maintenance;
 pub mod notifications;
 pub mod peer_addresses;
 pub mod peer_client;
+pub mod peer_discovery;
 pub mod peer_profile;
 pub mod peer_receive;
 pub mod peer_server;

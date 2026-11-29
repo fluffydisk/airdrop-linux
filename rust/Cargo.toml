@@ -40,3 +40,4 @@ subtle = "2"
 native-tls = "0.2"
 tokio-native-tls = "0.3"
 openssl = "0.10"
+mdns-sd = { version = "0.22.0", default-features = false, features = ["async"] }
