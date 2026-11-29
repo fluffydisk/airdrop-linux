@@ -15,7 +15,7 @@ async function fixture(t, options = {}) {
 }
 test('IPv6 HTTPS peer connections preserve pairing and verified file publication', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'nearby-ipv6-'));
-  const a = await new Nearby({ directory: path.join(root, 'a'), inbox: path.join(root, 'ai'), host: '127.0.0.1', port: 0, discovery: false, approve: async () => true }).initialize();
+  const a = await new Nearby({ directory: path.join(root, 'a'), inbox: path.join(root, 'ai'), host: '127.0.0.1', port: 0, discovery: false, approve: async () => true, rustWorkspace: process.env.AIRDROP_TEST_RUST_WORKSPACE }).initialize();
   const b = await new Nearby({ directory: path.join(root, 'b'), inbox: path.join(root, 'bi'), host: '::1', port: 0, discovery: false, approve: async () => true }).initialize();
   t.after(async () => { await a.stop(); await b.stop(); await fs.rm(root, { recursive: true, force: true }); });
   a.peers.set(b.id, { id: b.id, addresses: ['::1'], address: '::1', port: b.port, name: 'IPv6 receiver', online: true });
@@ -83,7 +83,10 @@ test('decline and unpaired devices cannot create transfers; certificate mismatch
   const { a, b, root } = await fixture(t, { approve: async () => false });
   await assert.rejects(a.pair(b.id), /declined/);
   await assert.rejects(a.request(a.peers.get(b.id), '/transfers/' + 'a'.repeat(32), { files: [] }), /Pair/);
-  await assert.rejects(a.request({ ...a.peers.get(b.id), id: 'a'.repeat(64) }, '/hello'), /identity changed/);
+  let requests = 0;
+  b.server.on('request', () => requests++);
+  await assert.rejects(a.request({ ...a.peers.get(b.id), id: 'a'.repeat(64) }, '/pair', { name: 'Other' }), /identity changed/);
+  assert.equal(requests, 0);
   assert.deepEqual(await fs.readdir(path.join(root, 'Bob', 'incoming')), []);
 });
 test('interruption resumes verified chunks after receiver restart and repairs stored corruption', async t => {

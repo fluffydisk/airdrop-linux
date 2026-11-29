@@ -305,6 +305,9 @@ fn write_response(result: impl Serialize) -> Result<(), Box<dyn std::error::Erro
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("peer-request-stdio")) && args.len() == 0 {
+        return write_response(airdrop_workspace::peer_client::execute(io::stdin().lock())?);
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("peer-profile-stdio")) && args.len() == 0 {
         let profile = airdrop_workspace::peer_profile::execute(read_request()?)?;
         return write_response(json!({ "data": profile }));

@@ -80,6 +80,8 @@ Rust, kurulum sırasında güncelleme kilidini ve işlem günlüğünü yazar, �
 
 ## Linux cihazlar arası aktarım
 
+Rust ikilileriyle hazırlanan masaüstünün giden HTTPS istekleri Rust üzerinden çalışır. İstemci kendi sertifikasını sunar ve HTTP isteğini göndermeden önce karşı cihazın sertifika parmak izini doğrular. Mevcut Nearby alıcılarıyla aynı HTTP protokolü kullanılır.
+
 Rust, yeni bir aktarım için geçici parçaları tutan dosya sistemi ile alım klasörünün boş alanını kontrol eder. İkisi aynı dosya sistemindeyse, parçalar ve tamamlanan dosya bir süre birlikte diskte kaldığı için iki kopyaya yetecek alan gerekir.
 
 Rust, kullanıcı onayından sonra alıcının ilk aktarım kaydını mevcut günlük biçiminde oluşturur. Yeniden denemede cihazı ve dosya listesini kayıtla karşılaştırır ve doğrulanmış parçaları bildirir. Rust, alıcıdaki aktarım geçmişini mevcut günlüklerden okur. İptal edilen aktarımın geçmiş kaydını korur ve alım klasörüne henüz yerleştirilmemiş parçalarını temizler.
