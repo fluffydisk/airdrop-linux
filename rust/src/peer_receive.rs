@@ -22,6 +22,7 @@ pub enum Request {
         id: String,
         peer: String,
         files: Vec<OfferedFile>,
+        inbox: PathBuf,
         approved: bool,
     },
     Status {
@@ -146,8 +147,9 @@ pub fn execute(request: Request) -> Value {
             id,
             peer,
             files,
+            inbox,
             approved,
-        } => offer(&directory, id, peer, files, approved),
+        } => offer(&directory, id, peer, files, &inbox, approved),
         Request::Status {
             directory,
             id,
@@ -223,6 +225,7 @@ fn offer(
     id: String,
     peer: String,
     files: Vec<OfferedFile>,
+    inbox: &Path,
     approved: bool,
 ) -> Result<Value> {
     if !directory.is_absolute() || !valid_id(&id) {
@@ -271,6 +274,7 @@ fn offer(
     if !approved {
         return Ok(Value::Null);
     }
+    check_space(&root, &Workspace::open(inbox)?, total)?;
     match sys::mkdirat(&root.directory, &id, Mode::RWXU) {
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(error) => return Err(io::Error::from(error).into()),
@@ -302,6 +306,32 @@ fn offer(
     save(&directory, &transfer)?;
     root.directory.sync_all()?;
     status(&directory, transfer)
+}
+
+fn check_space(journal: &Workspace, inbox: &Workspace, size: u64) -> Result<()> {
+    let free = |workspace: &Workspace| -> io::Result<u64> {
+        let stats = sys::fstatvfs(&workspace.directory)?;
+        Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
+    };
+    let same_disk = sys::fstat(&journal.directory)
+        .map_err(io::Error::from)?
+        .st_dev
+        == sys::fstat(&inbox.directory)
+            .map_err(io::Error::from)?
+            .st_dev;
+    // Chunks and the assembled file coexist until verification completes.
+    let enough = if same_disk {
+        size * 2 <= free(journal)?
+    } else {
+        size <= free(journal)? && size <= free(inbox)?
+    };
+    if !enough {
+        return Err(problem(
+            507,
+            "Not enough disk space on the receiving device",
+        ));
+    }
+    Ok(())
 }
 
 fn valid_id(id: &str) -> bool {

@@ -144,19 +144,24 @@ test('chunk tampering, wrong peer, invalid metadata, disk full, concurrent write
   await assert.rejects(b.store.finish(id, a.id, 0), /Missing chunk/);
   await assert.rejects(b.store.create('2'.repeat(32), a.id, [{ ...files[0], name: '../bad' }], async () => true), /metadata/);
   await assert.rejects(b.store.create('3'.repeat(32), a.id, files, async () => false), /declined/);
-  const statfs = fs.statfs; fs.statfs = async () => ({ bavail: 0, bsize: 1 });
-  try { await assert.rejects(b.store.create('4'.repeat(32), a.id, files, async () => true), /disk space/); } finally { fs.statfs = statfs; }
+  if (!b.store.rustWorkspace) {
+    const statfs = fs.statfs; fs.statfs = async () => ({ bavail: 0, bsize: 1 });
+    try { await assert.rejects(b.store.create('4'.repeat(32), a.id, files, async () => true), /disk space/); } finally { fs.statfs = statfs; }
+  }
   const writes = await Promise.allSettled([b.store.chunk(id, a.id, 0, 0, data, files[0].hash), b.store.chunk(id, a.id, 0, 0, data, files[0].hash)]);
   assert.equal(writes.filter(s => s.status === 'fulfilled').length, 1);
   await assert.rejects(b.store.chunk(id, a.id, 0, 0, Buffer.concat([data, data]), files[0].hash), { status: 422 });
   const saved = path.join(b.store.location(id), '0-0');
   assert.deepEqual(await fs.readFile(saved), data);
+  assert.deepEqual((await b.store.getStatus(id, a.id)).files[0].chunks, [0]);
   await fs.writeFile(saved, 'bad');
+  assert.deepEqual((await b.store.getStatus(id, a.id)).files[0].chunks, []);
   await assert.rejects(b.store.finish(id, a.id, 0), /Stored chunk failed verification/);
   assert.deepEqual(await fs.readdir(b.store.inbox), []);
   await assert.rejects(b.store.cancel(id, 'other'), { status: 403 });
   assert.deepEqual(await b.store.cancel(id, a.id), { status: 'cancelled' });
   await assert.rejects(b.store.read(id, a.id), /cancelled/);
+  await assert.rejects(b.store.getStatus(id, a.id), { status: 410 });
   assert.deepEqual(await fs.readdir(b.store.location(id)), ['state.json']);
   const [entry] = await b.store.history();
   assert.equal(typeof entry.created, 'number');
@@ -164,6 +169,40 @@ test('chunk tampering, wrong peer, invalid metadata, disk full, concurrent write
     id, peer: a.id, status: 'cancelled', created: entry.created,
     bytes: data.length, total: data.length, files: [{ name: 'x', size: data.length }]
   });
+});
+test('Rust checks journal and inbox capacity on shared and separate filesystems', {
+  skip: !process.env.AIRDROP_TEST_RUST_WORKSPACE
+}, async t => {
+  const first = await fs.mkdtemp(path.join(os.tmpdir(), 'nearby-capacity-'));
+  t.after(() => fs.rm(first, { recursive: true, force: true }));
+  let second;
+  try { second = await fs.mkdtemp('/dev/shm/nearby-capacity-'); }
+  catch (error) {
+    if (['ENOENT', 'EACCES', 'EROFS'].includes(error.code)) return t.skip('A second writable filesystem is required');
+    throw error;
+  }
+  t.after(() => fs.rm(second, { recursive: true, force: true }));
+  if ((await fs.stat(first)).dev === (await fs.stat(second)).dev) return t.skip('Separate filesystems are required');
+  const volumes = await Promise.all([first, second].map(async directory => {
+    const stats = await fs.statfs(directory);
+    return { directory, free: stats.bavail * stats.bsize };
+  }));
+  const [small, large] = volumes.sort((a, b) => a.free - b.free);
+  if (small.free < 4 * CHUNK || small.free + CHUNK >= Math.min(large.free, 64 * 1024 ** 3)) {
+    return t.skip('Distinct and measurable free-space limits are required');
+  }
+  const offer = (digit, directory, inbox, size) => runPeerWorker(
+    process.env.AIRDROP_TEST_RUST_WORKSPACE, 'peer-receive-stdio', {
+      action: 'offer', directory, inbox, id: digit.repeat(32), peer: 'a'.repeat(64), approved: true,
+      files: [{ name: 'file.bin', size, hash: '0'.repeat(64) }]
+    }
+  );
+  const size = Math.floor(small.free / 2) + CHUNK;
+  await assert.rejects(offer('1', small.directory, small.directory, size), { status: 507 });
+  assert.equal((await offer('2', large.directory, small.directory, size)).status, 'receiving');
+  assert.equal((await offer('3', small.directory, large.directory, size)).status, 'receiving');
+  await assert.rejects(offer('4', large.directory, small.directory, small.free + CHUNK), { status: 507 });
+  await assert.rejects(offer('5', small.directory, large.directory, small.free + CHUNK), { status: 507 });
 });
 test('discovery deduplicates identity, filters unsafe addresses and recovers address changes', async t => {
   const { a, b } = await fixture(t);
