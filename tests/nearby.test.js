@@ -7,7 +7,7 @@ const { interfaces } = require('../lib/sharing/addresses');
 async function fixture(t, options = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airdrop-nearby-'));
   const make = (name, extra) => new Nearby({ directory: path.join(root, name), inbox: path.join(root, name, 'inbox'), name, discovery: false, host: '127.0.0.1', approve: async () => true, ...extra });
-  const a = await make('Alice').initialize(), b = await make('Bob', options).initialize();
+  const a = await make('Alice').initialize(), b = await make('Bob', { rustWorkspace: process.env.AIRDROP_TEST_RUST_WORKSPACE, ...options }).initialize();
   t.after(async () => { await a.stop(); await b.stop(); await fs.rm(root, { recursive: true, force: true }); });
   const connect = () => { a.peers.set(b.id, { id: b.id, name: b.name, address: '127.0.0.1', addresses: ['127.0.0.1'], port: b.port, online: true }); b.peers.set(a.id, { id: a.id, name: a.name, address: '127.0.0.1', addresses: ['127.0.0.1'], port: a.port, online: true }); };
   connect(); return { a, b, root, connect };
@@ -87,6 +87,9 @@ test('chunk tampering, wrong peer, invalid metadata, disk full, concurrent write
   try { await assert.rejects(b.store.create('4'.repeat(32), a.id, files, async () => true), /disk space/); } finally { fs.statfs = statfs; }
   const writes = await Promise.allSettled([b.store.chunk(id, a.id, 0, 0, Buffer.from('abc'), files[0].hash), b.store.chunk(id, a.id, 0, 0, Buffer.from('abc'), files[0].hash)]);
   assert.equal(writes.filter(s => s.status === 'fulfilled').length, 1);
+  await fs.writeFile(path.join(b.store.location(id), '0-0'), 'bad');
+  await assert.rejects(b.store.finish(id, a.id, 0), /Stored chunk failed verification/);
+  assert.deepEqual(await fs.readdir(b.store.inbox), []);
   await b.store.cancel(id, a.id); await assert.rejects(b.store.read(id, a.id), /cancelled/);
 });
 test('discovery deduplicates identity, filters unsafe addresses and recovers address changes', async t => {
@@ -156,6 +159,13 @@ test('cancelled finalization never publishes a file and orphan creation journals
   await b.store.create(id, a.id, files, async () => true);
   await b.store.chunk(id, a.id, 0, 0, Buffer.from('abc'), files[0].hash);
   await assert.rejects(b.store.finish(id, a.id, 0, AbortSignal.abort()));
+  if (b.store.rustWorkspace) {
+    const controller = new AbortController();
+    const run = b.store.runRust.bind(b.store);
+    b.store.runRust = (...args) => { const pending = run(...args); controller.abort(); return pending; };
+    try { await assert.rejects(b.store.finish(id, a.id, 0, controller.signal), { name: 'AbortError' }); }
+    finally { b.store.runRust = run; }
+  }
   assert.deepEqual(await fs.readdir(b.store.inbox), []);
   await b.store.finish(id, a.id, 0); assert.equal((await b.store.history())[0].status, 'complete');
 });

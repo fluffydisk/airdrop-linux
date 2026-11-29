@@ -305,6 +305,9 @@ fn write_response(result: impl Serialize) -> Result<(), Box<dyn std::error::Erro
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("peer-receive-stdio")) && args.len() == 0 {
+        return write_response(airdrop_workspace::peer_receive::execute(read_request()?));
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("update-transaction-stdio"))
         && args.len() == 1
     {

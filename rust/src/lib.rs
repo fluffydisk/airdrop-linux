@@ -7,6 +7,7 @@ mod guest_share;
 pub mod initialization;
 pub mod maintenance;
 pub mod notifications;
+pub mod peer_receive;
 pub mod push;
 pub mod registration;
 pub mod relay;

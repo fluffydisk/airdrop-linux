@@ -90,7 +90,7 @@ function signInToProvider(){
 }
 let devicesReady, nearbyReady;
 const nearby = new (require('./core/lib/nearby').Nearby)({
-  maintenanceRoot: paths.root, directory: path.join(desktopData, 'nearby'), inbox: path.join(process.env.AIRDROP_SHARE_DIR || paths.files, 'Received'),
+  maintenanceRoot: paths.root, rustWorkspace, directory: path.join(desktopData, 'nearby'), inbox: path.join(process.env.AIRDROP_SHARE_DIR || paths.files, 'Received'),
   approve: async request => {
     if (!window || window.isDestroyed() || quitting) return false;
     return require('./transfer-consent').approveTransfer(window, request, { dialog });

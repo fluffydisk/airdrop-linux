@@ -78,6 +78,10 @@ Rust ikilileriyle hazırlanan betik kurulumunda masaüstü süreci güncelleme p
 
 Rust, kurulum sırasında güncelleme kilidini ve işlem günlüğünü yazar, çalışan uygulama dizinini yedekler ve hazırlanan dizini yerine alır. Kurtarma ikilisi uygulama dizininin dışında kalır ve kesinti sonrasında aynı günlükten yedeği geri yükleyebilir. Servis yetkilendirmesini ve yeniden başlatmayı mevcut başlatıcı yürütür.
 
+## Linux cihazlar arası aktarım
+
+Rust ikilileriyle hazırlanan masaüstünde alıcı, kesilmiş aktarımın diskteki parçalarını Rust ile yeniden doğrular. Son dosya yazılırken her parçanın boyutu ve SHA-256 değeri kontrol edilir. Rust aynı akışta dosyanın tamamının SHA-256 değerini hesaplar. Doğrulanan dosyayı alım klasörüne yayımlamak için mevcut aktarım günlüğü ve dosya adı kuralları kullanılır.
+
 ## Geçiş sırası
 
 Masaüstünün QR eşleştirmesini, çalışma alanı HTTP geçidini ve misafir paylaşımını Rust üzerinden denemek için `cargo build --release --locked --bin airdrop-share-gateway` çalıştır. Masaüstünü kaynak koddan başlatırken `AIRDROP_RUST_SHARE_GATEWAY_BIN` değerini derlenen ikilinin mutlak yoluna ayarla. Bu seçim yerel ağ ve HTTPS rölesi üzerinden kurulan oturumlarda geçerlidir. Misafir oturumu ve dosya akışları Rust sürecinde çalışır. Rust, misafirlerden gelen yüklemeleri her davet için oluşturulan ayrı klasöre kaydeder. Masaüstü arayüzü seçilen dosyaları Rust’a iletir ve dönen davetle QR kodunu oluşturur.
