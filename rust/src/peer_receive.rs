@@ -21,6 +21,14 @@ pub enum Request {
         id: String,
         peer: String,
     },
+    Cancel {
+        directory: PathBuf,
+        id: String,
+        peer: String,
+    },
+    History {
+        directory: PathBuf,
+    },
     Finish {
         directory: PathBuf,
         id: String,
@@ -124,6 +132,13 @@ pub fn execute(request: Request) -> Value {
             peer,
         } => load(&directory, &id, &peer)
             .and_then(|(directory, transfer)| status(&directory, transfer)),
+        Request::Cancel {
+            directory,
+            id,
+            peer,
+        } => load(&directory, &id, &peer)
+            .and_then(|(directory, transfer)| cancel(&directory, transfer)),
+        Request::History { directory } => history(&directory),
         Request::Finish {
             directory,
             id,
@@ -162,24 +177,38 @@ fn response(result: Result<Value>) -> Value {
 }
 
 fn load(directory: &Path, id: &str, peer: &str) -> Result<(Workspace, Transfer)> {
-    if !directory.is_absolute()
-        || id.len() != 32
-        || !id
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if !directory.is_absolute() || !valid_id(id) {
         return Err(problem(400, "Invalid transfer"));
     }
-    let unavailable = |error: io::Error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            problem(404, "Transfer unavailable. Send again.")
-        } else {
-            error.into()
-        }
-    };
     let transfer = Workspace::open(directory)
         .and_then(|root| root.subdirectory(id))
         .map_err(unavailable)?;
+    let data = read_journal(&transfer, id)?;
+    if data.peer != peer {
+        return Err(problem(403, "Transfer belongs to another device"));
+    }
+    if data.status == "cancelled" {
+        return Err(problem(410, "Transfer cancelled"));
+    }
+    Ok((transfer, data))
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn unavailable(error: io::Error) -> PeerError {
+    if error.kind() == io::ErrorKind::NotFound {
+        problem(404, "Transfer unavailable. Send again.")
+    } else {
+        error.into()
+    }
+}
+
+fn read_journal(transfer: &Workspace, id: &str) -> Result<Transfer> {
     const JOURNAL_LIMIT: u64 = 16 * 1024 * 1024;
     let mut contents = Vec::new();
     transfer
@@ -194,13 +223,77 @@ fn load(directory: &Path, id: &str, peer: &str) -> Result<(Workspace, Transfer)>
     if data.id != id {
         return Err(problem(400, "Invalid transfer"));
     }
-    if data.peer != peer {
-        return Err(problem(403, "Transfer belongs to another device"));
+    Ok(data)
+}
+
+fn cancel(directory: &Workspace, mut transfer: Transfer) -> Result<Value> {
+    transfer.status = "cancelled".to_owned();
+    save(directory, &transfer)?;
+    for entry in std::fs::read_dir(directory.descriptor_path())? {
+        let name = entry?.file_name();
+        if name == "state.json" {
+            continue;
+        }
+        match sys::unlinkat(&directory.directory, name, AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
     }
-    if data.status == "cancelled" {
-        return Err(problem(410, "Transfer cancelled"));
+    directory.directory.sync_all()?;
+    Ok(json!({ "status": transfer.status }))
+}
+
+fn history(path: &Path) -> Result<Value> {
+    let root = Workspace::open(path)?;
+    let mut transfers = Vec::new();
+    for entry in std::fs::read_dir(root.descriptor_path())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().filter(|id| valid_id(id)) else {
+            continue;
+        };
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        match root
+            .subdirectory(id)
+            .map_err(unavailable)
+            .and_then(|dir| read_journal(&dir, id))
+        {
+            Ok(transfer) => transfers.push(history_entry(transfer)),
+            Err(error) if error.status == 404 => {}
+            Err(error) => return Err(error),
+        }
     }
-    Ok((transfer, data))
+    transfers.sort_by_key(|entry| std::cmp::Reverse(entry["created"].as_u64()));
+    Ok(Value::Array(transfers))
+}
+
+fn history_entry(transfer: Transfer) -> Value {
+    let mut total = 0u64;
+    let mut bytes = 0u64;
+    let mut files = Vec::with_capacity(transfer.files.len());
+    for file in transfer.files {
+        total = total.saturating_add(file.size);
+        let mut entry = json!({ "name": file.name, "size": file.size });
+        if let Some(stored) = file.stored {
+            bytes = bytes.saturating_add(file.size);
+            entry["stored"] = json!(stored);
+        } else {
+            for part in file.chunks.keys() {
+                bytes = bytes.saturating_add(chunk_length(file.size, *part).unwrap_or_default());
+            }
+        }
+        files.push(entry);
+    }
+    let mut entry = json!({
+        "id": transfer.id, "peer": transfer.peer, "status": transfer.status, "total": total,
+        "bytes": bytes, "files": files
+    });
+    if let Some(created) = transfer.fields.get("created") {
+        entry["created"] = created.clone();
+    }
+    entry
 }
 
 fn chunk_length(size: u64, part: u64) -> Option<u64> {

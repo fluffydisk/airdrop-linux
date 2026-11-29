@@ -147,7 +147,16 @@ test('chunk tampering, wrong peer, invalid metadata, disk full, concurrent write
   await fs.writeFile(saved, 'bad');
   await assert.rejects(b.store.finish(id, a.id, 0), /Stored chunk failed verification/);
   assert.deepEqual(await fs.readdir(b.store.inbox), []);
-  await b.store.cancel(id, a.id); await assert.rejects(b.store.read(id, a.id), /cancelled/);
+  await assert.rejects(b.store.cancel(id, 'other'), { status: 403 });
+  assert.deepEqual(await b.store.cancel(id, a.id), { status: 'cancelled' });
+  await assert.rejects(b.store.read(id, a.id), /cancelled/);
+  assert.deepEqual(await fs.readdir(b.store.location(id)), ['state.json']);
+  const [entry] = await b.store.history();
+  assert.equal(typeof entry.created, 'number');
+  assert.deepEqual(JSON.parse(JSON.stringify(entry)), {
+    id, peer: a.id, status: 'cancelled', created: entry.created,
+    bytes: data.length, total: data.length, files: [{ name: 'x', size: data.length }]
+  });
 });
 test('discovery deduplicates identity, filters unsafe addresses and recovers address changes', async t => {
   const { a, b } = await fixture(t);
