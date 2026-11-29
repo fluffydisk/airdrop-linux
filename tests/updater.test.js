@@ -109,3 +109,86 @@ test('maintenance denies new mutations and drains existing leases before activat
   await fs.unlink(updater.statePaths(root).marker);
   const next = await maintenance.acquire(root); await next();
 });
+
+test('updater waits for Rust upload jobs and rejects new writes while the marker exists', {
+  skip: !process.env.AIRDROP_TEST_RUST_HTTP,
+  timeout: 10000
+}, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const root = await fixture(t);
+  const share = path.join(root, 'files');
+  const child = spawn(process.env.AIRDROP_TEST_RUST_HTTP, [share, '0'], {
+    env: { ...process.env, AIRDROP_MAINTENANCE_ROOT: root },
+    stdio: ['ignore', 'pipe', 'inherit']
+  });
+  const exited = once(child, 'exit');
+  t.after(async () => { child.kill(); await exited; });
+  const base = await Promise.race([
+    once(child.stdout, 'data').then(([data]) => data.toString().trim().replace('Listening on ', '')),
+    exited.then(() => { throw Error('Rust HTTP service exited during startup'); })
+  ]);
+  const startUpload = name => {
+    const request = http.request(base + '/files/' + name, {
+      method: 'PUT', headers: { 'Content-Length': 8 }
+    });
+    t.after(() => request.destroy());
+    const response = once(request, 'response').then(async ([incoming]) => {
+      for await (const _chunk of incoming) { /* Consume the response. */ }
+      return incoming.statusCode;
+    });
+    response.catch(() => {});
+    request.write('half');
+    return { request, response };
+  };
+  const leases = path.join(root, 'state/operations');
+  const waitForWorker = async () => {
+    const until = Date.now() + 3000;
+    while (true) {
+      const pending = await fs.readdir(leases).catch(error => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+      const staged = (await fs.readdir(share)).some(name => name.startsWith('.airdrop-'));
+      if (staged && pending.some(name => name.startsWith(child.pid + '-'))) return;
+      assert.ok(Date.now() < until, 'Rust upload did not register a lease and stage the file');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+
+  const { request: upload, response } = startUpload('in-progress.txt');
+  await waitForWorker();
+  const { marker } = updater.statePaths(root);
+  await fs.writeFile(marker, '{}');
+  await assert.rejects(maintenance.drain(root, 0), /Transfers are still running/);
+  const blocked = await fetch(base + '/files/blocked.txt', { method: 'PUT', body: 'no' });
+  assert.equal(blocked.status, 503);
+  assert.deepEqual(await blocked.json(), { error: 'Airdrop is updating. Try again shortly.' });
+
+  const { dev, ino } = await fs.stat(share, { bigint: true });
+  const listing = await fetch(base + '/internal/folders', { headers: { 'x-airdrop-workspace': `${dev}:${ino}` } });
+  assert.equal(listing.status, 200);
+  assert.deepEqual((await listing.json()).entries.map(entry => entry.name), ['user.txt']);
+
+  upload.end('done');
+  assert.equal(await response, 201);
+  await maintenance.drain(root, 0);
+  assert.deepEqual(await fs.readdir(leases), []);
+  assert.equal(await fs.readFile(path.join(share, 'in-progress.txt'), 'utf8'), 'halfdone');
+  await assert.rejects(fs.access(path.join(share, 'blocked.txt')), { code: 'ENOENT' });
+
+  await fs.unlink(marker);
+  const accepted = await fetch(base + '/files/after.txt', { method: 'PUT', body: 'ok' });
+  assert.equal(accepted.status, 201);
+  await accepted.text();
+
+  const aborted = startUpload('aborted.txt');
+  await waitForWorker();
+  await fs.writeFile(marker, '{}');
+  await assert.rejects(maintenance.drain(root, 0), /Transfers are still running/);
+  aborted.request.destroy();
+  await assert.rejects(aborted.response);
+  await maintenance.drain(root, 2000);
+  assert.deepEqual(await fs.readdir(leases), []);
+  assert.deepEqual((await fs.readdir(share)).sort(), ['after.txt', 'in-progress.txt', 'user.txt']);
+});

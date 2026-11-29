@@ -334,8 +334,11 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
   return { app, scan, notifyAll, subscribe, close: () => { closed = true; clearInterval(timer); },
     getSubscriptions: () => [...subscriptions], idle: () => queue };
 }
-function startRustHttp(binary, directory, stateDir) {
-  const child = spawn(binary, [directory, '0', '--managed', stateDir], { stdio: ['pipe', 'pipe', 'inherit'], detached: true });
+function startRustHttp(binary, directory, stateDir, maintenanceRoot) {
+  const child = spawn(binary, [directory, '0', '--managed', stateDir], {
+    stdio: ['pipe', 'pipe', 'inherit'], detached: true,
+    env: { ...process.env, AIRDROP_MAINTENANCE_ROOT: maintenanceRoot }
+  });
   child.stdin.on('error', () => {});
   return new Promise((resolve, reject) => {
     let output = '', ready = false;
@@ -371,16 +374,17 @@ async function main() {
   }
   const watchDir = process.env.WATCH_DIR || getPaths().files;
   const stateDir = process.env.AIRDROP_STATE_DIR || getPaths().pushState;
+  const maintenanceRoot = process.env.AIRDROP_HOME || path.dirname(watchDir);
   let rust, service;
   try {
     if (binary) {
       await fs.promises.mkdir(watchDir, { recursive: true });
       await fs.promises.mkdir(stateDir, { recursive: true, mode: 0o700 });
-      rust = await startRustHttp(binary, watchDir, stateDir);
+      rust = await startRustHttp(binary, watchDir, stateDir, maintenanceRoot);
     }
     const registerSubscription = rust && (subscription =>
       registerRustSubscription(watchDir, rust.port, subscription));
-    service = createServer({ watchDir, stateDir, rustUploadPort: rust?.port, registerSubscription });
+    service = createServer({ watchDir, stateDir, rustUploadPort: rust?.port, registerSubscription, maintenanceRoot });
     const { createGateway } = require('./lib/gateway');
     const gateway = createGateway({ api: service.app, uiDir: process.env.AIRDROP_UI_DIR || getPaths().ui });
     const server = gateway.listen(process.env.PORT || 6001, '127.0.0.1', () => console.log(`Airdrop API listening on localhost:${server.address().port}`));

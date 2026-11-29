@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use airdrop_workspace::{
-    Workspace, archive, clipboard, notifications, push, shared_path, subscriptions, trash,
+    Workspace, archive, clipboard, maintenance, notifications, push, shared_path, subscriptions,
+    trash,
 };
 use axum::body::Body;
 use axum::extract::{Path, State, rejection::PathRejection};
@@ -28,6 +29,7 @@ struct Server {
     origin: String,
     file_operations: Arc<Semaphore>,
     download_tickets: Mutex<HashMap<String, DownloadTicket>>,
+    maintenance_root: Option<PathBuf>,
     trash_lock: std::sync::Mutex<()>,
     subscriptions: Option<Arc<std::sync::Mutex<subscriptions::Store>>>,
 }
@@ -107,6 +109,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         authority,
         file_operations: Arc::new(Semaphore::new(8)),
         download_tickets: Mutex::new(HashMap::new()),
+        maintenance_root: std::env::var_os("AIRDROP_MAINTENANCE_ROOT")
+            .filter(|root| !root.is_empty())
+            .map(PathBuf::from),
         trash_lock: std::sync::Mutex::new(()),
         subscriptions,
     });
@@ -162,6 +167,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+async fn run_file_operation<T: Send + 'static>(
+    state: Arc<Server>,
+    mutates: bool,
+    operation: impl FnOnce(&Server) -> io::Result<T> + Send + 'static,
+) -> Result<io::Result<T>, Response> {
+    // Keep the lease in the disk worker. A client disconnect can cancel the
+    // request future while the worker is still publishing or cleaning up.
+    let result = tokio::task::spawn_blocking(move || {
+        let _lease = if mutates {
+            state
+                .maintenance_root
+                .as_deref()
+                .map(maintenance::acquire)
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(operation(&state))
+    })
+    .await;
+    match result {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(maintenance::AcquireError::Updating)) => Err(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Airdrop is updating. Try again shortly.",
+        )),
+        Ok(Err(maintenance::AcquireError::Io(error))) => {
+            eprintln!("Could not acquire the update lease: {error}");
+            Err(problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "File operation failed",
+            ))
+        }
+        Err(_) => Err(problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "File operation failed",
+        )),
+    }
+}
+
 async fn upload(
     State(state): State<Arc<Server>>,
     path: Result<Path<HashMap<String, String>>, PathRejection>,
@@ -199,7 +244,7 @@ async fn upload(
         }
     });
     let reader = SyncIoBridge::new(StreamReader::new(Box::pin(stream)));
-    match tokio::task::spawn_blocking(move || -> io::Result<_> {
+    match run_file_operation(state, true, move |state| {
         let _permit = permit;
         let stored = if directory.is_empty() {
             state.workspace.publish(&name, reader)?
@@ -217,6 +262,7 @@ async fn upload(
     })
     .await
     {
+        Err(response) => response,
         Ok(Ok(stored)) => (StatusCode::CREATED, Json(stored)).into_response(),
         Ok(Err(error)) if explorer && error.kind() == io::ErrorKind::NotFound => {
             problem(StatusCode::NOT_FOUND, "Shared folder not found")
@@ -481,7 +527,7 @@ async fn move_files(
             "Too many concurrent file operations",
         );
     };
-    match tokio::task::spawn_blocking(move || {
+    match run_file_operation(state, true, move |state| {
         let _permit = permit;
         state
             .workspace
@@ -489,6 +535,7 @@ async fn move_files(
     })
     .await
     {
+        Err(response) => response,
         Ok(Ok(results)) => Json(results).into_response(),
         Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
             problem(StatusCode::NOT_FOUND, "Shared file or folder not found")
@@ -531,7 +578,7 @@ async fn copy_files(
             "Too many concurrent file operations",
         );
     };
-    match tokio::task::spawn_blocking(move || {
+    match run_file_operation(state, true, move |state| {
         let _permit = permit;
         state
             .workspace
@@ -539,6 +586,7 @@ async fn copy_files(
     })
     .await
     {
+        Err(response) => response,
         Ok(Ok(result)) => (StatusCode::CREATED, Json(result)).into_response(),
         Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
             problem(StatusCode::NOT_FOUND, "Shared file or folder not found")
@@ -587,7 +635,8 @@ async fn trash_operation(
             "Too many concurrent file operations",
         );
     };
-    match tokio::task::spawn_blocking(move || -> io::Result<_> {
+    let mutates = !matches!(request, TrashRequest::List);
+    match run_file_operation(state, mutates, move |state| {
         let _permit = permit;
         let _lock = state
             .trash_lock
@@ -608,6 +657,7 @@ async fn trash_operation(
     })
     .await
     {
+        Err(response) => response,
         Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => problem(
             StatusCode::NOT_FOUND,
@@ -665,7 +715,8 @@ async fn clipboard_text(
     } else {
         axum::body::Bytes::new()
     };
-    match tokio::task::spawn_blocking(move || -> io::Result<Response> {
+    let mutates = matches!(method, Method::PUT | Method::DELETE);
+    match run_file_operation(state, mutates, move |state| {
         let _permit = permit;
         let workspace = &state.workspace;
         if method == Method::PUT {
@@ -687,6 +738,7 @@ async fn clipboard_text(
     })
     .await
     {
+        Err(response) => response,
         Ok(Ok(response)) => response,
         Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
             problem(StatusCode::NOT_FOUND, "Clipboard is empty")
@@ -738,7 +790,7 @@ async fn subscription_operation(
             "Too many concurrent file operations",
         );
     };
-    match tokio::task::spawn_blocking(move || -> io::Result<_> {
+    match run_file_operation(state, true, move |_| {
         let _permit = permit;
         store
             .lock()
@@ -748,6 +800,7 @@ async fn subscription_operation(
     })
     .await
     {
+        Err(response) => response,
         Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidInput => {
             problem(StatusCode::BAD_REQUEST, "Invalid push subscription")
@@ -830,7 +883,7 @@ async fn folders(
     } else {
         None
     };
-    match tokio::task::spawn_blocking(move || -> io::Result<_> {
+    match run_file_operation(state, name.is_some(), move |state| {
         let child;
         let directory = if relative.is_empty() {
             &state.workspace
@@ -853,6 +906,7 @@ async fn folders(
     })
     .await
     {
+        Err(response) => response,
         Ok(Ok((status, result))) => (status, Json(result)).into_response(),
         Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
             problem(StatusCode::NOT_FOUND, "Shared folder not found")
