@@ -2,6 +2,7 @@ use std::fs::{self, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use openssl::asn1::Asn1Time;
 use openssl::bn::{BigNum, MsbOption};
@@ -35,6 +36,18 @@ pub enum Request {
         directory: PathBuf,
         settings: Value,
     },
+    PairDetails {
+        local: String,
+        peer: String,
+        name: String,
+    },
+    TrustPeer {
+        directory: PathBuf,
+        settings: Value,
+        peer: String,
+        name: String,
+        endpoint: Option<PeerEndpoint>,
+    },
     LoadOutgoing {
         directory: PathBuf,
     },
@@ -42,6 +55,12 @@ pub enum Request {
         directory: PathBuf,
         transfers: Vec<Map<String, Value>>,
     },
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct PeerEndpoint {
+    addresses: Vec<String>,
+    port: u16,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -86,6 +105,52 @@ pub fn execute(request: Request) -> io::Result<Value> {
             replace_private(&profile, TRUSTED, &settings, SETTINGS_LIMIT)?;
             Ok(Value::Null)
         }
+        Request::PairDetails { local, peer, name } => {
+            check_fingerprint(&local)?;
+            check_fingerprint(&peer)?;
+            check_peer_name(&name)?;
+            let mut fingerprints = [local, peer];
+            fingerprints.sort_unstable();
+            let hash = format!("{:X}", Sha256::digest(fingerprints.join(":")));
+            let code = format!("{} {} {}", &hash[0..4], &hash[4..8], &hash[8..12]);
+            Ok(json!({ "name": name, "code": code }))
+        }
+        Request::TrustPeer {
+            directory,
+            mut settings,
+            peer,
+            name,
+            endpoint,
+        } => {
+            check_fingerprint(&peer)?;
+            check_peer_name(&name)?;
+            check_settings(&settings)?;
+            let trusted = settings["trusted"]
+                .as_object_mut()
+                .expect("validated trusted settings");
+            let record = match trusted.entry(peer) {
+                serde_json::map::Entry::Occupied(entry) => entry.into_mut(),
+                serde_json::map::Entry::Vacant(entry) => {
+                    let paired = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(io::Error::other)?
+                        .as_millis() as u64;
+                    entry.insert(json!({ "name": name, "autoAccept": false, "paired": paired }))
+                }
+            };
+            if let Some(endpoint) = endpoint
+                && record.get("endpoint").is_none()
+            {
+                let fields = record
+                    .as_object_mut()
+                    .ok_or_else(|| invalid("Invalid trusted device"))?;
+                fields.insert("endpoint".into(), serde_json::to_value(endpoint)?);
+            }
+            let record = record.clone();
+            let profile = Workspace::open(&directory)?;
+            replace_private(&profile, TRUSTED, &settings, SETTINGS_LIMIT)?;
+            Ok(record)
+        }
         Request::LoadOutgoing { directory } => {
             let profile = Workspace::open(&directory)?;
             let mut transfers: Vec<Map<String, Value>> =
@@ -108,6 +173,31 @@ pub fn execute(request: Request) -> io::Result<Value> {
             replace_private(&profile, OUTGOING, &transfers, OUTGOING_LIMIT)?;
             Ok(Value::Null)
         }
+    }
+}
+
+fn check_fingerprint(value: &str) -> io::Result<()> {
+    if value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Ok(())
+    } else {
+        Err(invalid("Invalid Nearby device identity"))
+    }
+}
+
+fn check_peer_name(name: &str) -> io::Result<()> {
+    if name.encode_utf16().count() <= 80
+        && !name
+            .trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+            .is_empty()
+        && !name.bytes().any(|b| matches!(b, 0..=31 | 127))
+    {
+        Ok(())
+    } else {
+        Err(invalid("Invalid device name"))
     }
 }
 

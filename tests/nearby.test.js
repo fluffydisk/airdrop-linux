@@ -66,8 +66,22 @@ test('Rust nearby profile chooses one private identity during concurrent first l
 });
 test('two independent TLS instances pair, transfer Unicode/empty/duplicate files and persist trust', async t => {
   const { a, b, root, connect } = await fixture(t);
-  assert.equal(code(a.id, b.id), code(b.id, a.id));
-  await a.pair(b.id);
+  const approvals = [];
+  for (const device of [a, b]) device.approve = async details => {
+    if (details.type === 'pair') approvals.push(details);
+    return true;
+  };
+  const pairing = a.pair(b.id);
+  await assert.rejects(a.pair(b.id), /Finish the current pairing/);
+  await pairing;
+  assert.deepEqual(approvals, [
+    { type: 'pair', name: 'Bob', code: code(a.id, b.id) },
+    { type: 'pair', name: 'Alice', code: code(b.id, a.id) }
+  ]);
+  assert.equal(approvals[0].code, approvals[1].code);
+  const savedTrust = JSON.parse(await fs.readFile(path.join(a.directory, 'trusted.json'), 'utf8'));
+  assert.deepEqual(savedTrust.trusted[b.id], a.settings.trusted[b.id]);
+  assert.equal(savedTrust.trusted[b.id].autoAccept, false);
   const source = path.join(root, 'hello ü.txt'); await fs.writeFile(source, crypto.randomBytes(CHUNK + 17));
   const empty = path.join(root, 'empty'); await fs.writeFile(empty, '');
   const result = await a.send(b.id, [source, empty, source]);
