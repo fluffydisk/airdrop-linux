@@ -41,6 +41,34 @@ pub struct Entry {
     pub modified: f64,
 }
 
+pub fn sort_entries(entries: &mut [Entry]) {
+    use icu_collator::{Collator, options::CollatorOptions};
+
+    let locale = ["LC_ALL", "LC_COLLATE", "LANG"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))
+        .and_then(|locale| {
+            locale
+                .split(['.', '@'])
+                .next()?
+                .replace('_', "-")
+                .parse::<icu_locale_core::Locale>()
+                .ok()
+        })
+        .unwrap_or_else(|| "en-US".parse().expect("known locale"));
+    let collator = Collator::try_new(locale.into(), CollatorOptions::default()).ok();
+    entries.sort_by(|a, b| {
+        (b.kind == "directory")
+            .cmp(&(a.kind == "directory"))
+            .then_with(|| {
+                collator.as_ref().map_or_else(
+                    || a.name.cmp(&b.name),
+                    |sort| sort.compare(&a.name, &b.name),
+                )
+            })
+    });
+}
+
 #[derive(serde::Serialize)]
 pub struct MoveResult {
     pub path: String,

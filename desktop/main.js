@@ -101,19 +101,24 @@ const shareDir = process.env.AIRDROP_SHARE_DIR || paths.files;
 let window, tray, timer, quitting = false, sending = false;
 let state = { status: 'offline', label: 'Checking services…' };
 const allowedPaths = new Set();
+const rustExplorerActions = new Set(['list', 'mkdir', 'move', 'copy', 'trashList', 'trash', 'restore', 'deleteTrash']);
+
+function rustWorkspaceRequest(command, input) {
+  const request = JSON.stringify({ ...input, root: path.resolve(shareDir), maintenanceRoot: paths.root });
+  return new Promise((resolve, reject) => {
+    const child = execFile(rustWorkspace, [command], { maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) return reject(Error(stderr.trim() || 'The Rust workspace operation could not complete.', { cause: error }));
+      try { resolve(JSON.parse(stdout)); }
+      catch (cause) { reject(Error('The Rust workspace returned an invalid result.', { cause })); }
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(request);
+  });
+}
 
 async function sendToWorkspace(sources, zip, destination) {
   if (rustWorkspace) {
-    const input = JSON.stringify({ root: path.resolve(shareDir), maintenanceRoot: paths.root, destination, sources, zip });
-    return new Promise((resolve, reject) => {
-      const child = execFile(rustWorkspace, ['send-stdio'], { maxBuffer: 2 * 1024 * 1024 }, (error, stdout, stderr) => {
-        if (error) return reject(Error(stderr.trim() || 'The Rust file transfer could not complete.', { cause: error }));
-        try { resolve(JSON.parse(stdout)); }
-        catch (cause) { reject(Error('The Rust file transfer returned an invalid result.', { cause })); }
-      });
-      child.stdin.on('error', () => {});
-      child.stdin.end(input);
-    });
+    return rustWorkspaceRequest('send-stdio', { sources, zip, destination });
   }
   const target = await explorer.directory(shareDir, destination);
   try { return await sendFiles(target.path, sources, zip, { anchored: true }); }
@@ -307,8 +312,16 @@ function registerIpc() {
   });
   ipcMain.handle('airdrop:clipboard-read', event => { ownWindow(event); return clipboard.readText(); });
   ipcMain.handle('airdrop:clipboard-copy', (event, text) => { ownWindow(event); validateText(text); return clipboard.writeText(text); });
-  ipcMain.handle('airdrop:clipboard-load', event => { ownWindow(event); return readSharedClipboard(shareDir); });
-  ipcMain.handle('airdrop:clipboard-share', (event, text) => { ownWindow(event); return operation(() => writeSharedClipboard(shareDir, text)); });
+  ipcMain.handle('airdrop:clipboard-load', event => {
+    ownWindow(event);
+    return rustWorkspace ? rustWorkspaceRequest('workspace-stdio', { action: 'clipboardLoad' }) : readSharedClipboard(shareDir);
+  });
+  ipcMain.handle('airdrop:clipboard-share', (event, text) => {
+    ownWindow(event);
+    validateText(text);
+    if (rustWorkspace) return rustWorkspaceRequest('workspace-stdio', { action: 'clipboardShare', text: text.toWellFormed() });
+    return operation(() => writeSharedClipboard(shareDir, text));
+  });
   ipcMain.handle('airdrop:choose', async event => {
     ownWindow(event);
     const result = await dialog.showOpenDialog(window, { properties: ['openFile', 'multiSelections'] });
@@ -340,6 +353,10 @@ function registerIpc() {
   });
   ipcMain.handle('airdrop:explorer', async (event, action, payload = {}) => {
     ownWindow(event);
+    if (rustWorkspace && rustExplorerActions.has(action)) {
+      const { directory, name, paths, id, ids } = payload;
+      return rustWorkspaceRequest('workspace-stdio', { action, directory: directory || '', name, paths, id, ids });
+    }
     const read = {
       list: () => explorer.list(shareDir, payload.directory || ''),
       open: () => explorer.openFile(shareDir, payload.path, async file => {

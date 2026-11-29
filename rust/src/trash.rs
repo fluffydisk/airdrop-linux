@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{self as sys, AtFlags, FileType, Mode, OFlags, RenameFlags};
+use rustix::fs::{self as sys, AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -48,12 +48,26 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| matches!(byte, b'a'..=b'f' | b'0'..=b'9' | b'-'))
 }
 
-fn trash_directory(root: &Workspace) -> io::Result<Workspace> {
+fn lock_trash(root: &Workspace, operation: FlockOperation) -> io::Result<(Workspace, File)> {
     match sys::mkdirat(&root.directory, TRASH, PRIVATE) {
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(error) => return Err(error.into()),
     }
-    Workspace::open(&root.descriptor_path().join(TRASH))
+    let trash = Workspace::open(&root.descriptor_path().join(TRASH))?;
+    // The HTTP server and desktop workers can open this same workspace from
+    // different processes. Keep the lock with the directory's on-disk records.
+    let lock: File = sys::openat(
+        &trash.directory,
+        ".lock",
+        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?
+    .into();
+    if !lock.metadata()?.is_file() {
+        return Err(bad("Invalid trash lock"));
+    }
+    sys::flock(&lock, operation)?;
+    Ok((trash, lock))
 }
 
 fn record(entry: &Workspace, id: &str) -> io::Result<Record> {
@@ -124,7 +138,7 @@ fn put(root: &Workspace, trash: &Workspace, path: &str) -> io::Result<Record> {
 
 pub fn move_to_trash(root: &Workspace, paths: &[String]) -> io::Result<Vec<TrashResult>> {
     let paths = selection(paths)?;
-    let trash = trash_directory(root)?;
+    let (trash, _lock) = lock_trash(root, FlockOperation::LockExclusive)?;
     Ok(paths
         .into_iter()
         .map(|path| match put(root, &trash, path) {
@@ -139,7 +153,7 @@ pub fn move_to_trash(root: &Workspace, paths: &[String]) -> io::Result<Vec<Trash
 }
 
 pub fn list(root: &Workspace) -> io::Result<Vec<Record>> {
-    let trash = trash_directory(root)?;
+    let (trash, _lock) = lock_trash(root, FlockOperation::LockShared)?;
     let mut records = Vec::new();
     for child in fs::read_dir(trash.descriptor_path())? {
         let child = child?;
@@ -163,7 +177,7 @@ pub fn restore(root: &Workspace, id: &str) -> io::Result<CopyResult> {
     if !valid_id(id) {
         return Err(bad("Invalid trash item"));
     }
-    let trash = trash_directory(root)?;
+    let (trash, _lock) = lock_trash(root, FlockOperation::LockExclusive)?;
     let entry = Workspace::open(&trash.descriptor_path().join(id))?;
     let record = record(&entry, id)?;
     let (relative, name) = record.path.rsplit_once('/').unwrap_or(("", &record.path));
@@ -210,7 +224,7 @@ pub fn delete(root: &Workspace, ids: &[String]) -> io::Result<()> {
     if ids.is_empty() || ids.len() > 1000 || !ids.iter().all(|id| valid_id(id)) {
         return Err(bad("Select valid trash items"));
     }
-    let trash = trash_directory(root)?;
+    let (trash, _lock) = lock_trash(root, FlockOperation::LockExclusive)?;
     for id in ids.iter().collect::<HashSet<_>>() {
         let path = trash.descriptor_path().join(id);
         if let Err(error) = fs::remove_dir_all(path)

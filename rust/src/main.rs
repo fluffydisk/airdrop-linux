@@ -1,19 +1,51 @@
 use std::env;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use airdrop_workspace::{StoredFile, Workspace, maintenance};
-use serde::{Deserialize, Serialize};
+use airdrop_workspace::{StoredFile, Workspace, maintenance, shared_path, sort_entries, trash};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SendRequest {
-    root: PathBuf,
-    maintenance_root: PathBuf,
+    #[serde(flatten)]
+    paths: WorkspacePaths,
     destination: String,
     sources: Vec<PathBuf>,
     zip: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspacePaths {
+    root: PathBuf,
+    maintenance_root: PathBuf,
+}
+
+impl WorkspacePaths {
+    fn check(&self) -> io::Result<()> {
+        if self.root.is_absolute() && self.maintenance_root.is_absolute() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected absolute workspace paths",
+            ))
+        }
+    }
+
+    fn lease(&self) -> io::Result<maintenance::Lease> {
+        match maintenance::acquire(&self.maintenance_root) {
+            Ok(lease) => Ok(lease),
+            Err(maintenance::AcquireError::Updating) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Airdrop is updating. Try again shortly.",
+            )),
+            Err(maintenance::AcquireError::Io(error)) => Err(error),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -37,20 +69,12 @@ fn send(request: SendRequest) -> Result<Vec<SendOutcome>, Box<dyn std::error::Er
     if request.sources.is_empty() || request.sources.len() > 1000 {
         return Err("Select 1–1000 files".into());
     }
-    if !request.root.is_absolute()
-        || !request.maintenance_root.is_absolute()
-        || request.sources.iter().any(|source| !source.is_absolute())
-    {
-        return Err("Expected absolute file and workspace paths".into());
+    request.paths.check()?;
+    if request.sources.iter().any(|source| !source.is_absolute()) {
+        return Err("Expected absolute source file paths".into());
     }
-    let _lease = match maintenance::acquire(&request.maintenance_root) {
-        Ok(lease) => lease,
-        Err(maintenance::AcquireError::Updating) => {
-            return Err("Airdrop is updating. Try again shortly.".into());
-        }
-        Err(maintenance::AcquireError::Io(error)) => return Err(error.into()),
-    };
-    let root = Workspace::open(&request.root)?;
+    let _lease = request.paths.lease()?;
+    let root = Workspace::open(&request.paths.root)?;
     let workspace = if request.destination.is_empty() {
         root
     } else {
@@ -85,16 +109,123 @@ fn send(request: SendRequest) -> Result<Vec<SendOutcome>, Box<dyn std::error::Er
         .collect())
 }
 
-fn send_stdio() -> Result<(), Box<dyn std::error::Error>> {
+#[derive(Deserialize)]
+struct WorkspaceRequest {
+    #[serde(flatten)]
+    paths: WorkspacePaths,
+    #[serde(flatten)]
+    action: WorkspaceAction,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+enum WorkspaceAction {
+    List {
+        directory: String,
+    },
+    Mkdir {
+        directory: String,
+        name: String,
+    },
+    Move {
+        directory: String,
+        paths: Vec<String>,
+    },
+    Copy {
+        directory: String,
+        paths: Vec<String>,
+        name: String,
+    },
+    TrashList,
+    Trash {
+        paths: Vec<String>,
+    },
+    Restore {
+        id: String,
+    },
+    DeleteTrash {
+        ids: Vec<String>,
+    },
+    ClipboardLoad,
+    ClipboardShare {
+        text: String,
+    },
+}
+
+fn workspace_action(request: WorkspaceRequest) -> Result<Value, Box<dyn std::error::Error>> {
+    use WorkspaceAction::*;
+    request.paths.check()?;
+    let _lease = match request.action {
+        List { .. } | TrashList | ClipboardLoad => None,
+        _ => Some(request.paths.lease()?),
+    };
+    if let ClipboardLoad = request.action {
+        return Ok(read_clipboard(&request.paths.root)?);
+    }
+    if let ClipboardShare { .. } = request.action {
+        std::fs::create_dir_all(&request.paths.root)?;
+    }
+    let root = Workspace::open(&request.paths.root)?;
+    Ok(match request.action {
+        List { directory } => {
+            let mut entries = if directory.is_empty() {
+                root.list("")?
+            } else {
+                root.subdirectory(&directory)?.list(&directory)?
+            };
+            sort_entries(&mut entries);
+            json!(entries)
+        }
+        Mkdir { directory, name } => {
+            let name = if directory.is_empty() {
+                root.create_directory(&name)?
+            } else {
+                root.subdirectory(&directory)?.create_directory(&name)?
+            };
+            json!({ "path": shared_path(&directory, &name), "name": name })
+        }
+        Move { directory, paths } => json!(root.move_files(&directory, &paths)?),
+        Copy {
+            directory,
+            paths,
+            name,
+        } => json!(root.copy_files(&directory, &paths, &name)?),
+        TrashList => json!(trash::list(&root)?),
+        Trash { paths } => json!(trash::move_to_trash(&root, &paths)?),
+        Restore { id } => json!(trash::restore(&root, &id)?),
+        DeleteTrash { ids } => {
+            trash::delete(&root, &ids)?;
+            json!({ "ok": true })
+        }
+        ClipboardShare { text } => {
+            root.replace_clipboard(text.as_bytes())?;
+            Value::Null
+        }
+        ClipboardLoad => unreachable!("clipboard reads handle a missing workspace"),
+    })
+}
+
+fn read_clipboard(root: &Path) -> io::Result<Value> {
+    match Workspace::open(root).and_then(|workspace| workspace.read_clipboard()) {
+        Ok(bytes) => Ok(json!(String::from_utf8_lossy(&bytes))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_request<T: DeserializeOwned>() -> Result<T, Box<dyn std::error::Error>> {
     // The desktop accepts up to 1000 paths and sends them over stdin, avoiding
     // the process argument limit and preserving characters such as newlines.
     const LIMIT: u64 = 32 * 1024 * 1024;
     let mut input = Vec::new();
     io::stdin().lock().take(LIMIT + 1).read_to_end(&mut input)?;
     if input.len() as u64 > LIMIT {
-        return Err("File selection is too large".into());
+        return Err("Workspace request is too large".into());
     }
-    let result = send(serde_json::from_slice(&input)?)?;
+    Ok(serde_json::from_slice(&input)?)
+}
+
+fn write_response(result: impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &result)?;
     writeln!(stdout)?;
@@ -106,7 +237,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
     if command.as_deref() == Some(std::ffi::OsStr::new("send-stdio")) && args.len() == 0 {
-        return send_stdio();
+        return write_response(send(read_request()?)?);
+    }
+    if command.as_deref() == Some(std::ffi::OsStr::new("workspace-stdio")) && args.len() == 0 {
+        return write_response(workspace_action(read_request()?)?);
     }
     if command.as_deref() == Some(std::ffi::OsStr::new("--help")) && args.len() == 0 {
         println!("Usage: airdrop-workspace <put|get> DIRECTORY NAME");

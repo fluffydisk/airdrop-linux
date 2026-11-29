@@ -40,7 +40,6 @@ struct Server {
     file_operations: Arc<Semaphore>,
     download_tickets: Mutex<HashMap<String, DownloadTicket>>,
     maintenance_root: Option<PathBuf>,
-    trash_lock: std::sync::Mutex<()>,
     subscriptions: Option<Arc<std::sync::Mutex<subscriptions::Store>>>,
     vapid_public_key: Option<String>,
     notification_task: Option<tokio::task::AbortHandle>,
@@ -181,7 +180,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         file_operations: Arc::new(Semaphore::new(8)),
         download_tickets: Mutex::new(HashMap::new()),
         maintenance_root,
-        trash_lock: std::sync::Mutex::new(()),
         subscriptions,
         vapid_public_key,
         notification_task: watcher.as_ref().map(tokio::task::JoinHandle::abort_handle),
@@ -923,10 +921,6 @@ async fn change_trash(state: Arc<Server>, request: TrashRequest) -> Response {
     let mutates = !matches!(request, TrashRequest::List);
     match run_file_operation(state, mutates, move |state| {
         let _permit = permit;
-        let _lock = state
-            .trash_lock
-            .lock()
-            .map_err(|_| io::Error::other("trash lock poisoned"))?;
         let root = &state.workspace;
         match request {
             TrashRequest::List => Ok(json!({ "entries": trash::list(root)? })),
@@ -1182,7 +1176,7 @@ async fn list_or_create_folder(
         } else {
             let mut entries = directory.list(&relative)?;
             if sort {
-                public_explorer::sort_entries(&mut entries);
+                airdrop_workspace::sort_entries(&mut entries);
             }
             Ok((StatusCode::OK, json!({ "entries": entries })))
         }

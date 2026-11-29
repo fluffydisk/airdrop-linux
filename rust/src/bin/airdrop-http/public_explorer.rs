@@ -2,43 +2,16 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use airdrop_workspace::{Entry, validate_name};
+use airdrop_workspace::validate_name;
 use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
-use icu_collator::{Collator, options::CollatorOptions};
 use percent_encoding::percent_decode_str;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::public_api::{json_body, media_type, read_body};
 use super::{DownloadRequest, Server, TrashRequest, problem};
-
-pub fn sort_entries(entries: &mut [Entry]) {
-    let locale = ["LC_ALL", "LC_COLLATE", "LANG"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))
-        .and_then(|locale| {
-            locale
-                .split(['.', '@'])
-                .next()?
-                .replace('_', "-")
-                .parse::<icu_locale_core::Locale>()
-                .ok()
-        })
-        .unwrap_or_else(|| "en-US".parse().expect("known locale"));
-    let collator = Collator::try_new(locale.into(), CollatorOptions::default()).ok();
-    entries.sort_by(|a, b| {
-        (b.kind == "directory")
-            .cmp(&(a.kind == "directory"))
-            .then_with(|| {
-                collator.as_ref().map_or_else(
-                    || a.name.cmp(&b.name),
-                    |sort| sort.compare(&a.name, &b.name),
-                )
-            })
-    });
-}
 
 type Query<'a> = HashMap<Cow<'a, str>, Option<Cow<'a, str>>>;
 
