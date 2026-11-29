@@ -14,6 +14,7 @@ const { getPaths } = require('./core/lib/paths');
 const { readSharedClipboard, writeSharedClipboard, validateText, readClipboardFile, readClipboardFiles } = require('./clipboard');
 const { workspaceUrl, checkConnection } = require('./connection');
 const { openFolder, dragFiles, withPortalFiles, retrieveClipboardFiles } = require('./file-integration');
+const { prepareDownload } = require('./workspace-download');
 const { bundledRustBinary } = require('./core/lib/rust-runtime');
 const rustWorkspace = bundledRustBinary(path.join(__dirname, 'core'), 'airdrop-workspace');
 for (const [variable, name] of [
@@ -385,19 +386,29 @@ function registerIpc() {
         return explorer.upload(shareDir, payload.directory || '', file.name, Readable.from([file.data]));
       },
       download: async () => {
-        const result = await explorer.download(shareDir, payload.paths);
+        const result = rustWorkspace
+          ? await prepareDownload(rustWorkspace, path.resolve(shareDir), payload.paths)
+          : await explorer.download(shareDir, payload.paths);
         let streamError; result.stream.on('error', error => { streamError = error; });
+        const writeDownload = async (file, options) => {
+          result.start?.();
+          await pipeline(result.stream, fs.createWriteStream(file, options));
+          await result.finished?.();
+        };
         try {
           const save = await dialog.showSaveDialog(window, { defaultPath: result.name });
           if (save.canceled) return;
           if (streamError) throw streamError;
           if (['flatpak','snap'].includes(distribution.source)) {
-            await pipeline(result.stream, fs.createWriteStream(save.filePath, {mode:0o600})); return;
+            await writeDownload(save.filePath, { mode: 0o600 }); return;
           }
           const temp = await fs.promises.mkdtemp(path.join(path.dirname(save.filePath), '.airdrop-download-'));
-          try { const output = path.join(temp, 'download'); await pipeline(result.stream, fs.createWriteStream(output, { flags: 'wx', mode: 0o600 })); await fs.promises.rename(output, save.filePath); }
+          try { const output = path.join(temp, 'download'); await writeDownload(output, { flags: 'wx', mode: 0o600 }); await fs.promises.rename(output, save.filePath); }
           finally { await fs.promises.rm(temp, { recursive: true, force: true }); }
-        } finally { result.stream.destroy(); }
+        } finally {
+          if (result.close) await result.close();
+          else result.stream.destroy();
+        }
       }
     };
     if (!Object.hasOwn(write, action)) throw new Error('Unknown file operation');

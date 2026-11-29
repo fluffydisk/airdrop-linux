@@ -738,17 +738,13 @@ async fn download_files(
         task.await.map_err(io::Error::other)??;
         Ok(axum::body::Bytes::new())
     }));
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
     (
         [
             (
                 header::CONTENT_DISPOSITION,
                 match archive_name {
                     Some(name) => format!("attachment; filename=\"{name}\""),
-                    None => format!("attachment; filename=airdrop-{timestamp}.zip"),
+                    None => format!("attachment; filename=\"{}\"", archive::download_name()),
                 },
             ),
             (header::CONTENT_TYPE, "application/zip".into()),

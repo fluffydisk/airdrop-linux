@@ -14,6 +14,14 @@ pub fn timestamped_name() -> String {
         .to_string()
 }
 
+pub fn download_name() -> String {
+    let milliseconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    format!("airdrop-{milliseconds}.zip")
+}
+
 pub struct ArchiveEntry {
     pub name: String,
     pub file: Option<File>,

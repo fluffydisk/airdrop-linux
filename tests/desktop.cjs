@@ -118,6 +118,35 @@ test('Electron: explicit Transfer send, workspace uploads, ZIP, clipboard, downl
   await manager.getByRole('checkbox', { name: `Select ${pngName}`, exact: true }).check(); await manager.getByRole('button', { name: 'Download', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('#fileExplorer .explorer-status').textContent === 'Download requested');
   assert.equal((await fs.readFile(saved)).subarray(1, 4).toString(), 'PNG');
+  const folderZip = path.join(root, 'folder.zip');
+  await app.evaluate(({ dialog }, output) => {
+    dialog.showSaveDialog = async (_window, options) => {
+      if (!/^airdrop-\d+\.zip$/.test(options.defaultPath)) throw Error('Expected the archive name');
+      return { canceled: false, filePath: output };
+    };
+  }, folderZip);
+  await page.evaluate(() => window.airdrop.explore('download', { paths: ['Belgeler'] }));
+  const folderArchive = await JSZip.loadAsync(await fs.readFile(folderZip));
+  assert.equal(await folderArchive.file('Belgeler/ü,a.txt').async('string'), 'desktop payload');
+  assert.ok(folderArchive.file('Belgeler/' + pngName));
+  const canceled = path.join(root, 'canceled.png');
+  await app.evaluate(({ dialog }, filePath) => {
+    dialog.showSaveDialog = async () => ({ canceled: true, filePath });
+  }, canceled);
+  await page.evaluate(name => window.airdrop.explore('download', { paths: ['Belgeler/' + name] }), pngName);
+  await assert.rejects(fs.access(canceled), { code: 'ENOENT' });
+  const pinned = path.join(share, 'pinned.txt'), pinnedCopy = path.join(root, 'pinned-copy.txt');
+  await fs.writeFile(pinned, 'original selection');
+  await app.evaluate(({ dialog }, { selected, output }) => {
+    dialog.showSaveDialog = async () => {
+      const files = process.getBuiltinModule('node:fs/promises');
+      await files.rename(selected, selected + '.old');
+      await files.writeFile(selected, 'replacement');
+      return { canceled: false, filePath: output };
+    };
+  }, { selected: pinned, output: pinnedCopy });
+  await page.evaluate(() => window.airdrop.explore('download', { paths: ['pinned.txt'] }));
+  assert.equal(await fs.readFile(pinnedCopy, 'utf8'), 'original selection');
   await page.locator('[data-view="clipboard"]').click();
   await app.evaluate(({ clipboard }) => clipboard.writeText('Normal editor paste'));
   await page.locator('#clipboardText').focus(); await page.keyboard.press('Control+v');

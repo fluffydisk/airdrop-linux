@@ -1,9 +1,11 @@
 use std::env;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use airdrop_workspace::{StoredFile, Workspace, maintenance, shared_path, sort_entries, trash};
+use airdrop_workspace::{
+    StoredFile, Workspace, archive, maintenance, shared_path, sort_entries, trash,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -213,16 +215,83 @@ fn read_clipboard(root: &Path) -> io::Result<Value> {
     }
 }
 
+const REQUEST_LIMIT: u64 = 32 * 1024 * 1024;
+
 fn read_request<T: DeserializeOwned>() -> Result<T, Box<dyn std::error::Error>> {
     // The desktop accepts up to 1000 paths and sends them over stdin, avoiding
     // the process argument limit and preserving characters such as newlines.
-    const LIMIT: u64 = 32 * 1024 * 1024;
     let mut input = Vec::new();
-    io::stdin().lock().take(LIMIT + 1).read_to_end(&mut input)?;
-    if input.len() as u64 > LIMIT {
+    io::stdin()
+        .lock()
+        .take(REQUEST_LIMIT + 1)
+        .read_to_end(&mut input)?;
+    if input.len() as u64 > REQUEST_LIMIT {
         return Err("Workspace request is too large".into());
     }
     Ok(serde_json::from_slice(&input)?)
+}
+
+fn download_stdio() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Deserialize)]
+    struct DownloadRequest {
+        root: PathBuf,
+        paths: Vec<String>,
+    }
+    let mut input = io::stdin().lock();
+    let mut request = Vec::new();
+    (&mut input)
+        .take(REQUEST_LIMIT + 1)
+        .read_until(b'\n', &mut request)?;
+    if request.len() as u64 > REQUEST_LIMIT || !request.ends_with(b"\n") {
+        return Err("Invalid desktop download request".into());
+    }
+    let DownloadRequest { root, paths } = serde_json::from_slice(&request)?;
+    if !root.is_absolute() {
+        return Err("Expected an absolute workspace path".into());
+    }
+    let workspace = Workspace::open(&root)?;
+    let mut entries = archive::collect(&workspace, &paths)?;
+    let single = matches!(entries.as_slice(), [entry] if entry.file.is_some());
+    let name = if single {
+        entries[0]
+            .name
+            .rsplit('/')
+            .next()
+            .expect("file name")
+            .to_owned()
+    } else {
+        archive::download_name()
+    };
+
+    // Keep the validated sources open while the desktop asks where to save.
+    // Metadata and diagnostics use stderr so stdout contains only the file bytes.
+    {
+        let mut metadata = io::stderr().lock();
+        serde_json::to_writer(&mut metadata, &json!({"name": name}))?;
+        writeln!(metadata)?;
+        metadata.flush()?;
+    }
+    let mut confirmation = Vec::new();
+    input.take(6).read_to_end(&mut confirmation)?;
+    if confirmation.is_empty() {
+        return Ok(());
+    }
+    if confirmation != b"save\n" {
+        return Err("Invalid desktop download confirmation".into());
+    }
+
+    let mut output = io::stdout().lock();
+    if single {
+        let mut file = entries
+            .pop()
+            .and_then(|entry| entry.file)
+            .expect("one regular file");
+        io::copy(&mut file, &mut output)?;
+    } else {
+        archive::write(entries, &mut output)?;
+    }
+    output.flush()?;
+    Ok(())
 }
 
 fn write_response(result: impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
@@ -241,6 +310,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if command.as_deref() == Some(std::ffi::OsStr::new("workspace-stdio")) && args.len() == 0 {
         return write_response(workspace_action(read_request()?)?);
+    }
+    if command.as_deref() == Some(std::ffi::OsStr::new("download-stdio")) && args.len() == 0 {
+        return download_stdio();
     }
     if command.as_deref() == Some(std::ffi::OsStr::new("--help")) && args.len() == 0 {
         println!("Usage: airdrop-workspace <put|get> DIRECTORY NAME");
