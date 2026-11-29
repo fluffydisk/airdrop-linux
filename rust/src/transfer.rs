@@ -56,9 +56,11 @@ impl Workspace {
                 file: Some(file),
             });
         }
-        self.publish_with(&archive::timestamped_name(), |staged| {
-            archive::write_transfer(entries, staged)
-        })
+        self.publish_with(
+            &archive::timestamped_name(),
+            |staged| archive::write_transfer(entries, staged),
+            || Ok(()),
+        )
     }
 }
 

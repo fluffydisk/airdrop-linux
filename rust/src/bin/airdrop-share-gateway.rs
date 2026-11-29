@@ -22,7 +22,8 @@ async fn main() -> io::Result<()> {
 }
 
 fn read_message<T: serde::de::DeserializeOwned>(input: &mut impl BufRead) -> io::Result<Option<T>> {
-    const LIMIT: u64 = 16 * 1024;
+    // Up to 100 selected file paths, including JSON escaping.
+    const LIMIT: u64 = 4 * 1024 * 1024;
     let mut bytes = Vec::new();
     input.take(LIMIT + 1).read_until(b'\n', &mut bytes)?;
     if bytes.is_empty() {

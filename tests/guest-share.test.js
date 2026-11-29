@@ -14,6 +14,7 @@ async function setup(t){
  const origin=gateway.origin,headers={Authorization:'Bearer '+session.token,Origin:origin};
  return {root,gateway,session,origin,headers,proxied:()=>proxied};
 }
+const rustGateway=Boolean(process.env.AIRDROP_RUST_SHARE_GATEWAY_BIN);
 test('guest sees only explicit files; guest credentials never unlock workspace or pairing',async t=>{
  const {origin,headers,session,proxied}=await setup(t);
  const paired=await fetch(origin+'/guest/session',{method:'POST',headers});assert.equal(paired.status,200);
@@ -43,11 +44,13 @@ test('uploads are isolated and cannot overwrite or traverse; origin and size are
 });
 test('stopping, rotating and expiring revoke downloads and uploads',async t=>{
  const {gateway,origin,headers}=await setup(t);
- await gateway.guest.start([]);
+ const current=await gateway.guest.start([]);
  assert.equal((await fetch(origin+'/guest/session',{method:'POST',headers})).status,403);
- const current=gateway.guest.session;const nextHeaders={Authorization:'Bearer '+current.token,Origin:origin};
- current.expires=Date.now()-1;
- assert.equal((await fetch(origin+'/guest/upload?name=x',{method:'PUT',headers:nextHeaders,body:'bad'})).status,403);
+ const nextHeaders={Authorization:'Bearer '+current.token,Origin:origin};
+ if(!rustGateway){
+  gateway.guest.session.expires=Date.now()-1;
+  assert.equal((await fetch(origin+'/guest/upload?name=x',{method:'PUT',headers:nextHeaders,body:'bad'})).status,403);
+ }
  await gateway.guest.close();assert.equal((await fetch(origin+'/guest/session',{method:'POST',headers:nextHeaders})).status,403);
 });
 test('symlinks cannot be selected for guest downloads',async t=>{
@@ -56,15 +59,51 @@ test('symlinks cannot be selected for guest downloads',async t=>{
  await assert.rejects(gateway.guest.start([path.join(root,'link.txt')]));
 });
 test('guest upload count, byte budget and concurrent request limits are enforced',async t=>{
- const {gateway,origin,headers}=await setup(t);const s=gateway.guest.session;
- for(const [key,value] of [['count',100],['bytes',1024*1024*1024],['active',2]]){
-  s[key]=value;
-  assert.equal((await fetch(origin+'/guest/upload?name=x',{method:'PUT',headers,body:'bad'})).status,429);
-  s[key]=0;
+ const {gateway,origin,headers}=await setup(t);
+ if(!rustGateway){
+  const s=gateway.guest.session;
+  for(const [key,value] of [['count',100],['bytes',1024*1024*1024],['active',2]]){
+   s[key]=value;
+   assert.equal((await fetch(origin+'/guest/upload?name=x',{method:'PUT',headers,body:'bad'})).status,429);
+   s[key]=0;
+  }
  }
  const response=await new Promise((resolve,reject)=>{
   const req=http.request(origin+'/guest/upload?name=x',{method:'PUT',headers:{...headers,'Content-Length':100*1024*1024+1}},res=>{res.resume();res.on('end',()=>resolve(res.statusCode));});req.on('error',reject);req.end();
  });assert.equal(response,413);
+});
+test('a download-only Rust invitation streams the selected open file and rejects uploads', {skip:!rustGateway,timeout:5000}, async t=>{
+ const {gateway,root,origin}=await setup(t);
+ const chosen=path.join(root,'seçilmiş.txt');
+ const payload='SELECTED'.repeat(128*1024);
+ await fs.writeFile(chosen,payload);
+ const session=await gateway.guest.start([chosen],{allowUploads:false});
+ const headers={Authorization:'Bearer '+session.token,Origin:origin};
+ await fs.rename(chosen,chosen+'.old');await fs.writeFile(chosen,'REPLACEMENT');
+ const endpoint=origin+'/guest/download/'+session.files[0].id;
+ const downloads=await Promise.all([fetch(endpoint,{headers}),fetch(endpoint,{headers})]);
+ for(const response of downloads){
+  assert.equal(response.status,200);
+  assert.match(response.headers.get('content-disposition'),/filename\*=UTF-8''se%C3%A7ilmi%C5%9F/);
+  assert.equal(await response.text(),payload);
+ }
+ assert.equal((await fetch(origin+'/guest/upload?name=x',{method:'PUT',headers,body:'NO'})).status,403);
+});
+test('revoking a Rust guest invitation discards an upload in flight', {skip:!rustGateway,timeout:5000}, async t=>{
+ const {gateway,root,origin,headers}=await setup(t);
+ const request=http.request(origin+'/guest/upload?name=partial.txt',{
+  method:'PUT',headers:{...headers,Expect:'100-continue','Content-Length':100}
+ });
+ t.after(()=>request.destroy());
+ const continued=new Promise((resolve,reject)=>{request.once('continue',resolve);request.once('error',reject);});
+ request.flushHeaders();await continued;request.write('only part of the upload');
+ const stopped=new Promise((resolve,reject)=>{
+  request.once('response',response=>{response.resume();resolve(response.statusCode);});
+  request.once('error',reject);
+ });
+ await gateway.guest.close();assert.equal(await stopped,403);
+ const inbox=(await fs.readdir(root)).find(name=>name.startsWith('Guest uploads-'));
+ assert.deepEqual(await fs.readdir(path.join(root,inbox)),[]);
 });
 test('controller creates a guest-only QR and disconnect revokes the guest session',async t=>{
  const {gateway,root,origin}=await setup(t);

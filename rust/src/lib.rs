@@ -3,6 +3,7 @@ pub mod archive;
 pub mod clipboard;
 pub mod config;
 pub mod gateway;
+mod guest_share;
 pub mod maintenance;
 pub mod notifications;
 pub mod push;
@@ -368,13 +369,27 @@ impl Workspace {
     }
 
     pub fn publish(&self, name: &str, mut source: impl Read) -> io::Result<StoredFile> {
-        self.publish_with(name, |staged| io::copy(&mut source, staged).map(|_| ()))
+        self.publish_when(name, &mut source, || Ok(()))
     }
 
-    fn publish_with(
+    fn publish_when<G>(
+        &self,
+        name: &str,
+        mut source: impl Read,
+        commit_guard: impl FnOnce() -> io::Result<G>,
+    ) -> io::Result<StoredFile> {
+        self.publish_with(
+            name,
+            |staged| io::copy(&mut source, staged).map(|_| ()),
+            commit_guard,
+        )
+    }
+
+    fn publish_with<G>(
         &self,
         name: &str,
         write: impl FnOnce(&mut File) -> io::Result<()>,
+        commit_guard: impl FnOnce() -> io::Result<G>,
     ) -> io::Result<StoredFile> {
         validate_name(name)?;
         // Keep staging on the same filesystem and resolve it through the held
@@ -395,6 +410,7 @@ impl Workspace {
         write(&mut staged)?;
         let size = staged.metadata()?.len();
         staged.sync_all()?;
+        let _commit_guard = commit_guard()?;
 
         for count in 0..=u32::MAX {
             let candidate = numbered_name(name, count);

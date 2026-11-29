@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::io;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,7 +23,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-const BRIDGE: HeaderName = HeaderName::from_static("x-airdrop-guest-bridge");
+use crate::guest_share::GuestShare;
+
 const HEALTH_BYTES: usize = 8192;
 
 #[derive(Deserialize)]
@@ -30,8 +32,7 @@ const HEALTH_BYTES: usize = 8192;
 pub struct Options {
     pub address: Ipv4Addr,
     pub backend: String,
-    pub guest_backend: String,
-    pub guest_key: String,
+    pub guest_root: Option<PathBuf>,
     pub secure: bool,
     pub proxy_host: Option<String>,
     pub state: SessionUpdate,
@@ -49,7 +50,19 @@ pub struct SessionUpdate {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Command {
-    Update { id: u64, state: SessionUpdate },
+    Update {
+        id: u64,
+        state: SessionUpdate,
+    },
+    StartGuest {
+        id: u64,
+        sources: Vec<PathBuf>,
+        #[serde(rename = "allowUploads")]
+        allow_uploads: bool,
+    },
+    StopGuest {
+        id: u64,
+    },
 }
 
 struct Session {
@@ -64,8 +77,7 @@ struct Session {
 struct Gateway {
     session: Mutex<Arc<Session>>,
     backend: axum::http::uri::Authority,
-    guest: axum::http::uri::Authority,
-    guest_key: HeaderValue,
+    guest: Arc<GuestShare>,
     secure: bool,
     proxy_host: Option<HeaderValue>,
     client: Client<HttpConnector, Incoming>,
@@ -74,12 +86,6 @@ struct Gateway {
 
 pub async fn serve(options: Options, mut commands: mpsc::Receiver<Command>) -> io::Result<()> {
     let backend = loopback(&options.backend)?;
-    let guest = loopback(&options.guest_backend)?;
-    let guest_key = HeaderValue::from_str(&options.guest_key)
-        .map_err(|_| invalid("Invalid guest bridge key"))?;
-    if !crate::relay_protocol::valid_device_key(&options.guest_key) {
-        return Err(invalid("Invalid guest bridge key"));
-    }
     let proxy_host = options
         .proxy_host
         .map(|host| HeaderValue::from_str(&host))
@@ -97,25 +103,44 @@ pub async fn serve(options: Options, mut commands: mpsc::Receiver<Command>) -> i
             CancellationToken::new(),
         )?)),
         backend,
-        guest,
-        guest_key,
+        guest: Arc::new(GuestShare::default()),
         secure: options.secure,
         proxy_host,
         client: Client::builder(TokioExecutor::new()).build(connector),
         events,
     });
-    write_event(json!({ "type": "listening", "port": port }))?;
     let mut connections = JoinSet::new();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    write_event(json!({ "type": "listening", "port": port }))?;
     loop {
         tokio::select! {
             _ = term.recv() => break,
             _ = interrupt.recv() => break,
             command = commands.recv() => {
-                let Some(Command::Update { id, state }) = command else { break };
-                gateway.update(state)?;
-                write_event(json!({ "type": "updated", "id": id }))?;
+                let Some(command) = command else { break };
+                let event = match command {
+                    Command::Update { id, state } => {
+                        gateway.update(state)?;
+                        json!({ "type": "updated", "id": id })
+                    }
+                    Command::StartGuest { id, sources, allow_uploads } => {
+                        let result = if gateway.current().origin.is_some() {
+                            gateway.guest.start(options.guest_root.clone(), sources, allow_uploads).await
+                        } else {
+                            Err("Guest sharing is unavailable")
+                        };
+                        match result {
+                            Ok(session) => json!({ "type": "updated", "id": id, "result": session }),
+                            Err(error) => json!({ "type": "updated", "id": id, "error": error }),
+                        }
+                    }
+                    Command::StopGuest { id } => {
+                        gateway.guest.stop();
+                        json!({ "type": "updated", "id": id })
+                    }
+                };
+                write_event(event)?;
             }
             Some(event) = outgoing.recv() => write_event(event)?,
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -140,6 +165,7 @@ pub async fn serve(options: Options, mut commands: mpsc::Receiver<Command>) -> i
             }
         }
     }
+    gateway.guest.stop();
     gateway.current().cancelled.cancel();
     connections.shutdown().await;
     Ok(())
@@ -219,6 +245,7 @@ impl Gateway {
         };
         let next = Session::new(update, self.secure, cancelled)?;
         if rotated {
+            self.guest.stop();
             current.cancelled.cancel();
         }
         *current = Arc::new(next);
@@ -250,7 +277,7 @@ impl Gateway {
         }
         let path = request.uri().path();
         if path.starts_with("/guest/") {
-            return self.forward(request, session, true).await;
+            return self.guest.handle(request, origin, self.secure).await;
         }
         match (request.method(), path) {
             (&Method::GET, "/pair/") => {
@@ -267,7 +294,7 @@ impl Gateway {
                     .into_response();
             }
             (&Method::POST, "/pair/") => {
-                if text_header(request.headers(), header::ORIGIN) != Some(origin) {
+                if !matches_origin(request.headers(), origin, true) {
                     return StatusCode::FORBIDDEN.into_response();
                 }
                 return self.pair(request, session).await;
@@ -282,14 +309,11 @@ impl Gateway {
                 .into_response();
         }
         if matches!(*request.method(), Method::CONNECT | Method::TRACE)
-            || request
-                .headers()
-                .get(header::ORIGIN)
-                .is_some_and(|value| value != origin)
+            || !matches_origin(request.headers(), origin, false)
         {
             return StatusCode::FORBIDDEN.into_response();
         }
-        self.forward(request, session, false).await
+        self.forward(request, session).await
     }
 
     async fn pair(&self, request: Request<Incoming>, session: Arc<Session>) -> Response {
@@ -323,13 +347,10 @@ impl Gateway {
         self: Arc<Self>,
         mut request: Request<Incoming>,
         session: Arc<Session>,
-        guest: bool,
     ) -> Response {
-        let verify = !guest
-            && request.method() == Method::GET
+        let verify = request.method() == Method::GET
             && request.uri().path() == "/push/health"
             && session.cookie_authorized(request.headers());
-        let authority = if guest { &self.guest } else { &self.backend };
         let path = request
             .uri()
             .path_and_query()
@@ -337,7 +358,7 @@ impl Gateway {
             .unwrap_or_else(|| axum::http::uri::PathAndQuery::from_static("/"));
         let uri = Uri::builder()
             .scheme("http")
-            .authority(authority.clone())
+            .authority(self.backend.clone())
             .path_and_query(path)
             .build()
             .expect("fixed loopback authority and parsed path");
@@ -354,17 +375,12 @@ impl Gateway {
         for name in forwarded {
             headers.remove(name);
         }
-        headers.remove(&BRIDGE);
-        if guest {
-            headers.insert(BRIDGE.clone(), self.guest_key.clone());
-        } else {
-            headers.remove(header::AUTHORIZATION);
-            headers.remove(header::COOKIE);
-            headers.insert(
-                header::HOST,
-                session.host.clone().expect("active sharing host"),
-            );
-        }
+        headers.remove(header::AUTHORIZATION);
+        headers.remove(header::COOKIE);
+        headers.insert(
+            header::HOST,
+            session.host.clone().expect("active sharing host"),
+        );
         let Ok(mut response) = self.client.request(request).await else {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -373,10 +389,7 @@ impl Gateway {
                 .into_response();
         };
         crate::gateway::strip_hop_by_hop(response.headers_mut());
-        if !guest {
-            response.headers_mut().remove(header::SET_COOKIE);
-        }
-        response.headers_mut().remove(&BRIDGE);
+        response.headers_mut().remove(header::SET_COOKIE);
         if verify && response.status() == StatusCode::OK {
             return response.map(|body| self.monitor_health(body, session));
         }
@@ -421,6 +434,14 @@ impl Gateway {
 
 fn text_header(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
     headers.get(name)?.to_str().ok()
+}
+
+pub(crate) fn matches_origin(headers: &HeaderMap, origin: &str, required: bool) -> bool {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    match values.next() {
+        None => !required,
+        Some(value) => value == origin && values.next().is_none(),
+    }
 }
 
 fn loopback(input: &str) -> io::Result<axum::http::uri::Authority> {

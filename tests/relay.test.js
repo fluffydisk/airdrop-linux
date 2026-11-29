@@ -80,7 +80,8 @@ async function fixture(t, options={}) {
    res.setHeader('content-type','text/plain');res.end('private file: '+req.url);
  });
  const backendPort=await listen(backend);t.after(()=>{backend.closeAllConnections();backend.close();});
- const gateway=createShareGateway({backend:'http://127.0.0.1:'+backendPort,secure:true});const target=await gateway.listen();t.after(()=>gateway.close());
+ const guestRoot=path.join(dir,'guest');
+ const gateway=createShareGateway({backend:'http://127.0.0.1:'+backendPort,secure:true,guestRoot});const target=await gateway.listen();t.after(()=>gateway.close());
  const deviceKey = crypto.randomBytes(32).toString('base64url');
  const createClient = overrides => {
    const config = { url, accessKey, deviceKey, target: target.target, retryDelay: 50,
@@ -102,7 +103,7 @@ async function fixture(t, options={}) {
    } else client.control.destroy();
  };
  const headers = { authorization: 'Bearer ' + accessKey, 'x-airdrop-device': deviceKey };
- return {client,gateway,url,request,states,cert,certFile:path.join(dir,'cert'),accessKey,headers,dropConnection,createClient};
+ return {client,gateway,url,request,states,cert,certFile:path.join(dir,'cert'),accessKey,headers,dropConnection,createClient,guestRoot};
 }
 test('TLS reverse tunnel pairs a browser, streams uploads/downloads and revokes access on disconnect', {timeout:20000}, async t=>{
  const f=await fixture(t), origin=f.gateway.origin;
@@ -114,6 +115,15 @@ test('TLS reverse tunnel pairs a browser, streams uploads/downloads and revokes 
  const payload=crypto.randomBytes(4*1024*1024+17);
  const uploaded=await f.request(origin+'/upload',{method:'PUT',headers:{cookie,'content-type':'application/octet-stream'}},payload);
  assert.equal(uploaded.status,200);assert.deepEqual(uploaded.body,payload);
+ const invitation=await f.gateway.guest.start([]);
+ const guest=await f.request(origin+'/guest/session',{method:'POST',headers:{origin,authorization:'Bearer '+invitation.token}});
+ assert.equal(guest.status,200);assert.match(guest.headers['set-cookie'][0],/Secure/);
+ const guestCookie=guest.headers['set-cookie'][0].split(';')[0];
+ const guestUpload=await f.request(origin+'/guest/upload?name=relay.bin',{method:'PUT',headers:{cookie:guestCookie,origin}},payload);
+ assert.equal(guestUpload.status,201);assert.equal(JSON.parse(guestUpload.body).size,payload.length);
+ const [inbox]=await fs.readdir(f.guestRoot);
+ assert.deepEqual(await fs.readFile(path.join(f.guestRoot,inbox,'relay.bin')),payload);
+ assert.equal((await f.request(origin+'/file',{headers:{cookie:guestCookie}})).status,401);
  assert.equal((await f.request(origin+'/file',{headers:{cookie,origin:'https://evil.test'}})).status,403);
  assert.equal((await f.request(origin+'/pair/',{method:'POST',headers:{origin},body:''},JSON.stringify({token:'wrong'}))).status,403);
  await f.client.stop();await new Promise(r=>setTimeout(r,30));

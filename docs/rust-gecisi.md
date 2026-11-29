@@ -70,7 +70,7 @@ dufs’u aynı komutla başlatmak için `bash scripts/start-rust-server.sh --wit
 
 ## Geçiş sırası
 
-Masaüstünün QR eşleştirmesini ve çalışma alanına giden HTTP isteklerini Rust üzerinden denemek için `cargo build --release --locked --bin airdrop-share-gateway` çalıştır. Masaüstünü kaynak koddan başlatırken `AIRDROP_RUST_SHARE_GATEWAY_BIN` değerini derlenen ikilinin mutlak yoluna ayarla. Bu seçim yerel ağ ve HTTPS rölesi üzerinden kurulan oturumlarda geçerlidir. Misafir dosyalarının izinleri, kotaları ve dosya işlemleri mevcut Node.js bileşeninde çalışır.
+Masaüstünün QR eşleştirmesini, çalışma alanı HTTP geçidini ve misafir paylaşımını Rust üzerinden denemek için `cargo build --release --locked --bin airdrop-share-gateway` çalıştır. Masaüstünü kaynak koddan başlatırken `AIRDROP_RUST_SHARE_GATEWAY_BIN` değerini derlenen ikilinin mutlak yoluna ayarla. Bu seçim yerel ağ ve HTTPS rölesi üzerinden kurulan oturumlarda geçerlidir. Misafir oturumu ve dosya akışları Rust sürecinde çalışır. Rust, misafirlerden gelen yüklemeleri her davet için oluşturulan ayrı klasöre kaydeder. Masaüstü arayüzü seçilen dosyaları Rust’a iletir ve dönen davetle QR kodunu oluşturur.
 
 | Bileşen | Rust'ta teslimat ve doğrulama |
 | --- | --- |
