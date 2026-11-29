@@ -10,9 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{Workspace, numbered_name, transfer::MAX_PEER_TRANSFER_BYTES, validate_name};
-
-const CHUNK: u64 = 1024 * 1024;
+use crate::{
+    Workspace, numbered_name,
+    transfer::{MAX_PEER_TRANSFER_BYTES, PEER_CHUNK_BYTES as CHUNK},
+    validate_name,
+};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]

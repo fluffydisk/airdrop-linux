@@ -86,7 +86,7 @@ Rust, kullanıcı onayından sonra alıcının ilk aktarım kaydını mevcut gü
 
 Rust ikilileriyle hazırlanan masaüstünde alıcı, gelen parçanın boyutunu ve SHA-256 değerini Rust ile doğrular. Parçayı diske yazıp aktarım günlüğünü kaydettikten sonra gönderene onay verir. Kesilmiş aktarımın diskteki parçalarını Rust ile yeniden doğrular. Son dosya yazılırken her parçanın boyutu ve SHA-256 değeri kontrol edilir. Rust aynı akışta dosyanın tamamının SHA-256 değerini hesaplar. Doğrulanan dosyayı mevcut dosyalara dokunmadan alım klasörüne yerleştirir ve aktarım günlüğünü günceller. İşlem dosya yerleştikten sonra kesilirse sonraki deneme, günlüğe kaydedilen dosya kimliği ve SHA-256 değeriyle aynı dosyayı tanır.
 
-Gönderen, dosya listesini, boyutları ve SHA-256 değerlerini Rust’ta hazırlar. Gönderimden önce ve son doğrulama isteğinden hemen önce dosya kimliği kontrol edilir. Dosya değişirse aktarım durur. Önceki aktarımı sürdürmek için dosya listesi ile içerik özetleri aktarım günlüğündekilerle eşleşmelidir.
+Gönderen, dosya listesini, boyutları ve SHA-256 değerlerini Rust’ta hazırlar. Rust, her dosyanın istenen parçalarını aynı açık dosyadan okur ve her parçanın SHA-256 değerini hesaplar. Okumanın iki yanında ve alıcıya son doğrulama isteğini göndermeden önce dosya kimliği kontrol edilir. Dosya değişirse aktarım durur. Önceki aktarımı sürdürmek için dosya listesi ile içerik özetleri aktarım günlüğündekilerle eşleşmelidir.
 
 Rust, gönderenin geçmişini aynı `outgoing.json` biçiminde okur ve kaydeder. Bu geçmiş dosyası 31 MiB ile sınırlıdır. Uygulama yeniden başladığında hazırlık, bekleme veya gönderim aşamasında kalan kayıtlar kesildi olarak görünür. Aynı aktarımı yeniden denemek için dosya yolları ve dosya listesi korunur.
 

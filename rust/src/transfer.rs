@@ -1,17 +1,18 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, BufRead, Read, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::archive::{self, ArchiveEntry, MAX_TRANSFER_BYTES, transfer_size_error};
 use crate::{StoredFile, Workspace, numbered_name, same_file, validate_name};
 
 pub(crate) const MAX_PEER_TRANSFER_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+pub(crate) const PEER_CHUNK_BYTES: u64 = 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct PeerSource {
@@ -26,13 +27,76 @@ struct PeerFile {
     hash: String,
 }
 
-#[derive(PartialEq, Eq, Serialize)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 struct SourceIdentity {
     device: String,
     inode: String,
     size: String,
     modified: String,
     changed: String,
+}
+
+#[derive(Deserialize)]
+struct PeerReadRequest {
+    path: PathBuf,
+    identity: SourceIdentity,
+}
+
+pub fn read_peer_chunks(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    let mut command = String::new();
+    input.by_ref().take(32 * 1024).read_line(&mut command)?;
+    if !command.ends_with('\n') {
+        return Err(io::Error::other("Invalid peer source metadata"));
+    }
+    let request: PeerReadRequest = serde_json::from_str(&command)?;
+    let file = open_source(&request.path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidInput => {
+            io::Error::other("Source file changed")
+        }
+        _ if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            io::Error::other("Source file changed")
+        }
+        _ => error,
+    })?;
+    let verify = || -> io::Result<u64> {
+        let metadata = file.metadata()?;
+        if SourceIdentity::from(&metadata) != request.identity {
+            return Err(io::Error::other("Source file changed"));
+        }
+        Ok(metadata.len())
+    };
+    let size = verify()?;
+    let mut buffer = vec![0; PEER_CHUNK_BYTES as usize];
+    loop {
+        command.clear();
+        input.by_ref().take(32).read_line(&mut command)?;
+        let Some(command) = command.strip_suffix('\n') else {
+            return Err(io::Error::other("Peer source reader was closed"));
+        };
+        verify()?;
+        if command == "finish" {
+            return Ok(());
+        }
+        let offset = command
+            .parse::<u64>()
+            .ok()
+            .and_then(|part| part.checked_mul(PEER_CHUNK_BYTES))
+            .filter(|offset| *offset < size)
+            .ok_or_else(|| io::Error::other("Invalid source part"))?;
+        let length = (size - offset).min(PEER_CHUNK_BYTES) as usize;
+        let chunk = &mut buffer[..length];
+        file.read_exact_at(chunk, offset).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::other("Source file changed")
+            } else {
+                error
+            }
+        })?;
+        verify()?;
+        write!(output, "{:x}", Sha256::digest(&*chunk))?;
+        output.write_all(chunk)?;
+        output.flush()?;
+    }
 }
 
 impl SourceIdentity {
@@ -86,7 +150,7 @@ pub fn prepare_peer_sources(sources: &[PathBuf]) -> io::Result<Vec<PeerSource>> 
         let identity = SourceIdentity::from(&stat);
         let mut hasher = Sha256::new();
         let mut bytes = 0;
-        let mut bounded = input.by_ref().take(size + 1);
+        let mut bounded = (&mut input).take(size + 1);
         loop {
             let count = bounded.read(&mut buffer)?;
             if count == 0 {

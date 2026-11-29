@@ -126,6 +126,21 @@ test('Rust manifest detects a source replaced after preparation and keeps retrie
   await fs.rename(original, source);
   assert.equal((await a.send(b.id, [], stopped.id)).status, 'complete');
   assert.equal(await fs.readFile(path.join(b.store.inbox, 'document.txt'), 'utf8'), 'original');
+
+  const changing = path.join(root, 'changing.bin');
+  await fs.writeFile(changing, 'sent before the local source changed');
+  a.request = async (...args) => {
+    const response = await request(...args);
+    if (args[1].endsWith('/0/0')) await fs.appendFile(changing, '!');
+    return response;
+  };
+  const interrupted = await a.send(b.id, [changing]);
+  assert.equal(interrupted.status, 'interrupted');
+  assert.match(interrupted.error, /Source file changed/);
+  const record = (await b.store.history()).find(file => file.id === interrupted.id);
+  assert.equal(record.bytes, interrupted.total);
+  assert.equal(record.status, 'receiving');
+  assert.deepEqual(await fs.readdir(b.store.inbox), ['document.txt']);
 });
 test('chunk tampering, wrong peer, invalid metadata, disk full, concurrent writes and decline are explicit', async t => {
   const { a, b } = await fixture(t); await a.pair(b.id);
