@@ -80,6 +80,8 @@ Rust, kurulum sırasında güncelleme kilidini ve işlem günlüğünü yazar, �
 
 ## Linux cihazlar arası aktarım
 
+Rust, DNS-SD üzerinden duyurulan ve önceki eşleştirmeden saklanan adresleri etkin yerel ağ arayüzleriyle karşılaştırır. Aynı ağda bulunmayan adresleri eler ve IPv6 link-local adreslerine ilgili arayüzü ekler. DNS-SD duyuruları ve sorguları masaüstü sürecinde çalışır.
+
 Rust ikilileriyle hazırlanan masaüstünün giden HTTPS istekleri Rust üzerinden çalışır. İstemci kendi sertifikasını sunar ve HTTP isteğini göndermeden önce karşı cihazın sertifika parmak izini doğrular. Mevcut Nearby alıcılarıyla aynı HTTP protokolü kullanılır.
 
 Gelen HTTPS bağlantılarını Rust kabul eder ve istemcinin sertifikaya ait özel anahtarı kullandığını TLS üzerinden doğrular. Rust, sertifikanın parmak izini masaüstünün eşleştirme ve aktarım akışına özel bir Unix soketi üzerinden iletir.

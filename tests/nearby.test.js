@@ -253,15 +253,25 @@ test('Rust checks journal and inbox capacity on shared and separate filesystems'
 test('discovery deduplicates identity, filters unsafe addresses and recovers address changes', async t => {
   const { a, b } = await fixture(t);
   a.peers.clear(); a.refresh = async () => {};
-  a.networkInterfaces = () => [{ name: 'wifi', address: '192.168.1.1', netmask: '255.255.255.0' }, { name: 'wired', address: '10.0.0.1', netmask: '255.255.255.0' }];
-  const s = { txt: { id: b.id, name: 'Same name', v: '1' }, addresses: ['8.8.8.8', '127.0.0.1', '192.168.1.2'], port: 1234 };
-  a.discovered(s); a.discovered({ ...s, addresses: ['10.0.0.8'], port: 4567 });
+  a.networkInterfaces = () => [
+    { name: 'wifi', address: '192.168.1.1', netmask: '255.255.255.0' },
+    { name: 'wired', address: '10.0.0.1', netmask: '255.255.255.0' },
+    { name: 'wifi', address: 'fe80::1', netmask: 'ffff:ffff:ffff:ffff::' },
+    { name: 'wired', address: 'fe80::2', netmask: 'ffff:ffff:ffff:ffff::' }
+  ];
+  const s = { txt: { id: b.id, name: 'Same name', v: '1' }, addresses: [
+    '8.8.8.8', '127.0.0.1', 'ff02::1', '::ffff:192.168.1.2', '::1', '192.168.1.2',
+    'fe80::3%wired', 'fe80::3%missing', 'fe80::4', 'fe80::4%wifi'
+  ], port: 1234 };
+  await a.discovered(s);
+  assert.deepEqual(a.peers.get(b.id).addresses, ['192.168.1.2', 'fe80::3%wired', 'fe80::4%wifi', 'fe80::4%wired']);
+  await a.discovered({ ...s, addresses: ['10.0.0.8'], port: 4567 });
   assert.equal(a.peers.size, 1); assert.deepEqual(a.peers.get(b.id).addresses, ['10.0.0.8']);
-  a.discovered({ ...s, txt: { ...s.txt, id: a.id } }); assert.equal(a.peers.size, 1);
+  await a.discovered({ ...s, txt: { ...s.txt, id: a.id } }); assert.equal(a.peers.size, 1);
 });
 test('real DNS-SD multicast discovers two running services and transfers without entered addresses', { timeout: 20000 }, async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airdrop-mdns-'));
-  const a = new Nearby({ directory: path.join(root, 'a'), inbox: path.join(root, 'a-inbox'), name: 'Same friendly name', approve: async () => true });
+  const a = new Nearby({ directory: path.join(root, 'a'), inbox: path.join(root, 'a-inbox'), name: 'Same friendly name', approve: async () => true, rustWorkspace: process.env.AIRDROP_TEST_RUST_WORKSPACE });
   const b = new Nearby({ directory: path.join(root, 'b'), inbox: path.join(root, 'b-inbox'), name: 'Same friendly name', approve: async () => true });
   t.after(async () => { await a.stop(); await b.stop(); await fs.rm(root, { recursive: true, force: true }); });
   await a.initialize(); await b.initialize();
