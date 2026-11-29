@@ -6,6 +6,7 @@ pub mod gateway;
 pub mod maintenance;
 pub mod notifications;
 pub mod push;
+pub mod relay;
 pub mod snapshot;
 pub mod subscriptions;
 pub mod transfer;

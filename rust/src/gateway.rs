@@ -52,7 +52,7 @@ impl Gateway {
     }
 }
 
-fn strip_hop_by_hop(headers: &mut HeaderMap) {
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let connection_headers: Vec<_> = headers
         .get_all(header::CONNECTION)
         .iter()

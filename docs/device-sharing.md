@@ -134,8 +134,9 @@ Enrollment issues a device-scoped token rather than distributing the relay's
 master key, and applies rate/concurrency limits. The credential remains in the
 private desktop state file and is not returned to the renderer.
 
-The optional relay requires DNS for its domain and wildcard subdomains, a trusted
-TLS certificate, and Node 18+. Run `node network/relay/server.js` with:
+The optional relay requires DNS for its domain and wildcard subdomains and a
+trusted TLS certificate. Build it with `cargo build --release --locked --bin airdrop-relay`
+and run `target/release/airdrop-relay` with these settings:
 
 ```sh
 AIRDROP_RELAY_DOMAIN=relay.example.com
@@ -146,8 +147,9 @@ AIRDROP_RELAY_KEY=/etc/airdrop-relay/privkey.pem
 PORT=443
 ```
 
-Keep these in a private service environment file. A systemd example is in
-[airdrop-relay.service.example](../systemd/airdrop-relay.service.example).
+Keep these in a private service environment file. The Node.js relay can also be
+started with the same settings using `node network/relay/server.js`. Its systemd
+example is in [airdrop-relay.service.example](../systemd/airdrop-relay.service.example).
 No managed service is configured/deployed by this repository. It is optional;
 the normal Wi-Fi/free internet wizard does not ask the user to host one.
 

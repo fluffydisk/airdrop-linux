@@ -2,7 +2,9 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs/promises'), os = require('node:os'), path = require('node:path');
 const http = require('node:http'), https = require('node:https'), crypto = require('node:crypto');
-const { execFile } = require('node:child_process'), { promisify } = require('node:util');
+const { execFile, spawn } = require('node:child_process'), { promisify } = require('node:util');
+const { once } = require('node:events');
+const { createInterface } = require('node:readline');
 const { createRelay } = require('../lib/relay-server');
 const { RelayClient } = require('../lib/relay-client');
 const { ShareGateway } = require('../lib/device-share');
@@ -14,8 +16,33 @@ async function fixture(t, options={}) {
  await promisify(execFile)('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',path.join(dir,'key'),'-out',path.join(dir,'cert'),'-subj','/CN=relay.test','-addext','subjectAltName=DNS:relay.test,DNS:*.relay.test']);
  const cert=await fs.readFile(path.join(dir,'cert')), key=await fs.readFile(path.join(dir,'key'));
  const accessKey=crypto.randomBytes(32).toString('hex');
- const relay=createRelay({domain:'relay.test',accessKey,tls:{cert,key},...options});t.after(()=>relay.close());
- const port=await listen(relay.server), url='https://relay.test:'+port;
+ let port;
+ if (process.env.AIRDROP_TEST_RUST_RELAY) {
+   const child = spawn(process.env.AIRDROP_TEST_RUST_RELAY, [], {
+     env: { ...process.env, HOST: '127.0.0.1', PORT: '0', AIRDROP_RELAY_DOMAIN: 'relay.test',
+       AIRDROP_RELAY_ACCESS_KEY: accessKey, AIRDROP_RELAY_CERT: path.join(dir, 'cert'),
+       AIRDROP_RELAY_KEY: path.join(dir, 'key'), AIRDROP_RELAY_ENROLLMENT: options.enrollment ? '1' : '0',
+       AIRDROP_RELAY_ENROLLMENT_LIMIT: String(options.enrollmentLimit ?? 30) },
+     stdio: ['ignore', 'pipe', 'inherit']
+   });
+   const exited = once(child, 'exit');
+   t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill(); await exited; });
+   port = await Promise.race([
+     (async () => {
+       for await (const line of createInterface({ input: child.stdout })) {
+         const match = /^Airdrop relay listening on 127\.0\.0\.1:(\d+)$/.exec(line);
+         if (match) return Number(match[1]);
+       }
+       throw Error('Rust relay did not report its port');
+     })(),
+     exited.then(() => { throw Error('Rust relay exited during startup'); })
+   ]);
+ } else {
+   const relay = createRelay({domain:'relay.test',accessKey,tls:{cert,key},...options});
+   t.after(() => relay.close());
+   port = await listen(relay.server);
+ }
+ const url='https://relay.test:'+port;
  function request(target, options={}, body) { return new Promise((resolve,reject)=>{
    const req=https.request(target,{ca:cert,lookup,...options},res=>{const chunks=[];res.on('data',c=>chunks.push(c));res.on('error',reject);res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks)}));});
    req.on('error',reject);req.end(body);
@@ -31,7 +58,7 @@ async function fixture(t, options={}) {
  const ready=new Promise(r=>{connected=r;});
  const client=new RelayClient({url,accessKey,deviceKey:crypto.randomBytes(32).toString('base64url'),target:target.target,retryDelay:50,transportOptions:{ca:cert,lookup},onState:event=>{states.push(event);if(event.origin){gateway.setOrigin(event.origin);connected(event);}}});
  t.after(()=>client.stop());client.start();await ready;
- return {relay,client,gateway,url,request,states,cert,accessKey};
+ return {client,gateway,url,request,states,cert,accessKey};
 }
 test('TLS reverse tunnel pairs a browser, streams uploads/downloads and revokes access on disconnect', {timeout:20000}, async t=>{
  const f=await fixture(t), origin=f.gateway.origin;
@@ -52,6 +79,8 @@ test('relay denies untrusted TLS and wrong registration keys; reconnect restores
  const f=await fixture(t);
  const denied=await f.request(f.url+'/v1/control',{method:'POST',headers:{authorization:'Bearer wrong','x-airdrop-device':crypto.randomBytes(32).toString('base64url')}});
  assert.equal(denied.status,401);
+ const duplicate = await f.request(f.url+'/v1/control', {method:'POST',headers:f.client.headers});
+ assert.equal(duplicate.status,409);
  await assert.rejects(new Promise((resolve,reject)=>{const req=https.get(f.url+'/health',{lookup},resolve);req.on('error',reject);}),/self-signed/);
  const origin=f.gateway.origin;f.client.control.destroy();
  for(let i=0;i<100 && f.states.filter(s=>s.origin).length<2;i++)await new Promise(r=>setTimeout(r,20));

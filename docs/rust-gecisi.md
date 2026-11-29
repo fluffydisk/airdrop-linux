@@ -61,6 +61,11 @@ dufs’u aynı komutla başlatmak için `bash scripts/start-rust-server.sh --wit
 
 Önceden derlenmiş bir ikiliyi `airdrop-http --server` ile doğrudan çalıştırabilirsin. Bu kip ortam değişkenlerini ve `AIRDROP_ENV_FILE` veya varsayılan `config/server.env` dosyasını okur. `AIRDROP_RUST_HTTP_BIN` ile `npm start` da bu ikiliyi başlatabilir. Ayrı başlatılan bir Rust servisine bağlanmak için `AIRDROP_RUST_UPLOAD_PORT` mevcut seçenektir. Bu durumda Rust sürecine `AIRDROP_MAINTENANCE_ROOT` olarak geçidin kullandığı uygulama kökünü verirsen aynı güncelleme kilidini ve işlem kayıtlarını kullanır.
 
+## HTTPS rölesi
+
+`cargo build --release --locked --bin airdrop-relay` ile röle sunucusunu derle.
+`target/release/airdrop-relay` mevcut röle ortam değişkenlerini, TLS sertifikasını ve özel anahtarı kullanır. Mevcut masaüstü istemcisiyle cihaz kaydı, HTTP tünelleri ve akış halinde dosya aktarımı doğrulandı. [Röle yapılandırması](device-sharing.md)
+
 ## Geçiş sırası
 
 | Bileşen | Rust'ta teslimat ve doğrulama |
