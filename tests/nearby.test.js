@@ -7,7 +7,8 @@ const { interfaces } = require('../lib/sharing/addresses');
 async function fixture(t, options = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airdrop-nearby-'));
   const make = (name, extra) => new Nearby({ directory: path.join(root, name), inbox: path.join(root, name, 'inbox'), name, discovery: false, host: '127.0.0.1', approve: async () => true, ...extra });
-  const a = await make('Alice').initialize(), b = await make('Bob', { rustWorkspace: process.env.AIRDROP_TEST_RUST_WORKSPACE, ...options }).initialize();
+  const rustWorkspace = process.env.AIRDROP_TEST_RUST_WORKSPACE;
+  const a = await make('Alice', { rustWorkspace }).initialize(), b = await make('Bob', { rustWorkspace, ...options }).initialize();
   t.after(async () => { await a.stop(); await b.stop(); await fs.rm(root, { recursive: true, force: true }); });
   const connect = () => { a.peers.set(b.id, { id: b.id, name: b.name, address: '127.0.0.1', addresses: ['127.0.0.1'], port: b.port, online: true }); b.peers.set(a.id, { id: a.id, name: a.name, address: '127.0.0.1', addresses: ['127.0.0.1'], port: a.port, online: true }); };
   connect(); return { a, b, root, connect };
@@ -73,6 +74,34 @@ test('interruption resumes verified chunks after receiver restart and repairs st
   const retry = await a.send(b.id, [], first.id); assert.equal(retry.status, 'complete', retry.error); assert.equal(uploads, 4);
   assert.equal(hash(await fs.readFile(path.join(b.store.inbox, 'large'))), hash(await fs.readFile(source)));
   uploads = 0; const again = await a.send(b.id, [], first.id); assert.equal(again.status, 'complete'); assert.equal(uploads, 0);
+});
+test('Rust manifest detects a source replaced after preparation and keeps retries compatible', {
+  skip: !process.env.AIRDROP_TEST_RUST_WORKSPACE
+}, async t => {
+  const { a, b, root } = await fixture(t);
+  await a.pair(b.id);
+  const source = path.join(root, 'document.txt'), original = path.join(root, 'original');
+  await fs.writeFile(source, 'original');
+  const request = a.request.bind(a);
+  let replaced = false;
+  a.request = async (...args) => {
+    if (!replaced && args[2]?.files) {
+      replaced = true;
+      await fs.rename(source, original);
+      await fs.writeFile(source, 'modified');
+    }
+    return request(...args);
+  };
+  const stopped = await a.send(b.id, [source]);
+  assert.equal(stopped.status, 'interrupted');
+  assert.match(stopped.error, /Source file changed/);
+  assert.equal((await b.store.history())[0].bytes, 0);
+  assert.deepEqual(await fs.readdir(b.store.inbox), []);
+  const mismatch = await a.send(b.id, [], stopped.id);
+  assert.match(mismatch.error, /Source files changed\. Start a new transfer/);
+  await fs.rename(original, source);
+  assert.equal((await a.send(b.id, [], stopped.id)).status, 'complete');
+  assert.equal(await fs.readFile(path.join(b.store.inbox, 'document.txt'), 'utf8'), 'original');
 });
 test('chunk tampering, wrong peer, invalid metadata, disk full, concurrent writes and decline are explicit', async t => {
   const { a, b } = await fixture(t); await a.pair(b.id);

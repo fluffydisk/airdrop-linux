@@ -82,6 +82,8 @@ Rust, kurulum sırasında güncelleme kilidini ve işlem günlüğünü yazar, �
 
 Rust ikilileriyle hazırlanan masaüstünde alıcı, kesilmiş aktarımın diskteki parçalarını Rust ile yeniden doğrular. Son dosya yazılırken her parçanın boyutu ve SHA-256 değeri kontrol edilir. Rust aynı akışta dosyanın tamamının SHA-256 değerini hesaplar. Doğrulanan dosyayı alım klasörüne yayımlamak için mevcut aktarım günlüğü ve dosya adı kuralları kullanılır.
 
+Gönderen, dosya listesini, boyutları ve SHA-256 değerlerini Rust’ta hazırlar. Gönderimden önce ve son doğrulama isteğinden hemen önce dosya kimliği kontrol edilir. Dosya değişirse aktarım durur. Önceki aktarımı sürdürmek için dosya listesi ile içerik özetleri aktarım günlüğündekilerle eşleşmelidir.
+
 ## Geçiş sırası
 
 Masaüstünün QR eşleştirmesini, çalışma alanı HTTP geçidini ve misafir paylaşımını Rust üzerinden denemek için `cargo build --release --locked --bin airdrop-share-gateway` çalıştır. Masaüstünü kaynak koddan başlatırken `AIRDROP_RUST_SHARE_GATEWAY_BIN` değerini derlenen ikilinin mutlak yoluna ayarla. Bu seçim yerel ağ ve HTTPS rölesi üzerinden kurulan oturumlarda geçerlidir. Misafir oturumu ve dosya akışları Rust sürecinde çalışır. Rust, misafirlerden gelen yüklemeleri her davet için oluşturulan ayrı klasöre kaydeder. Masaüstü arayüzü seçilen dosyaları Rust’a iletir ve dönen davetle QR kodunu oluşturur.

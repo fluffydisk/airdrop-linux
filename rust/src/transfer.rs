@@ -1,12 +1,112 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io;
-use std::path::Path;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::archive::{self, ArchiveEntry, MAX_TRANSFER_BYTES, transfer_size_error};
 use crate::{StoredFile, Workspace, numbered_name, same_file, validate_name};
+
+pub(crate) const MAX_PEER_TRANSFER_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+#[derive(Serialize)]
+pub struct PeerSource {
+    file: PeerFile,
+    identity: SourceIdentity,
+}
+
+#[derive(Serialize)]
+struct PeerFile {
+    name: String,
+    size: u64,
+    hash: String,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct SourceIdentity {
+    device: String,
+    inode: String,
+    size: String,
+    modified: String,
+    changed: String,
+}
+
+impl SourceIdentity {
+    fn from(stat: &std::fs::Metadata) -> Self {
+        let nanoseconds = |seconds: i64, nanos: i64| {
+            (i128::from(seconds) * 1_000_000_000 + i128::from(nanos)).to_string()
+        };
+        // A JSON number cannot represent every inode or nanosecond timestamp.
+        Self {
+            device: stat.dev().to_string(),
+            inode: stat.ino().to_string(),
+            size: stat.len().to_string(),
+            modified: nanoseconds(stat.mtime(), stat.mtime_nsec()),
+            changed: nanoseconds(stat.ctime(), stat.ctime_nsec()),
+        }
+    }
+}
+
+pub fn prepare_peer_sources(sources: &[PathBuf]) -> io::Result<Vec<PeerSource>> {
+    if sources.is_empty() || sources.len() > 1000 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose 1–1000 files",
+        ));
+    }
+    let mut files = Vec::with_capacity(sources.len());
+    let mut remaining = MAX_PEER_TRANSFER_BYTES;
+    let mut buffer = [0; 128 * 1024];
+    for source in sources {
+        let name = file_name(source)?.to_owned();
+        let mut input = open_source(source).map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidInput
+                || error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+            {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Choose regular files; folders can be shared in Files.",
+                )
+            } else {
+                error
+            }
+        })?;
+        let stat = input.metadata()?;
+        let size = stat.len();
+        remaining = remaining.checked_sub(size).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "A transfer must be at most 64 GiB",
+            )
+        })?;
+        let identity = SourceIdentity::from(&stat);
+        let mut hasher = Sha256::new();
+        let mut bytes = 0;
+        let mut bounded = input.by_ref().take(size + 1);
+        loop {
+            let count = bounded.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            bytes += count as u64;
+            hasher.update(&buffer[..count]);
+        }
+        if bytes != size || SourceIdentity::from(&input.metadata()?) != identity {
+            return Err(io::Error::other("Source file changed"));
+        }
+        let file = PeerFile {
+            name,
+            size,
+            hash: format!("{:x}", hasher.finalize()),
+        };
+        files.push(PeerSource { file, identity });
+    }
+    Ok(files)
+}
 
 impl Workspace {
     pub fn send_file(&self, source: &Path) -> io::Result<StoredFile> {

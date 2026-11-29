@@ -305,6 +305,13 @@ fn write_response(result: impl Serialize) -> Result<(), Box<dyn std::error::Erro
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("peer-send-manifest-stdio"))
+        && args.len() == 0
+    {
+        let sources: Vec<PathBuf> = read_request()?;
+        let files = airdrop_workspace::transfer::prepare_peer_sources(&sources)?;
+        return write_response(json!({"data": files}));
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("peer-receive-stdio")) && args.len() == 0 {
         return write_response(airdrop_workspace::peer_receive::execute(read_request()?));
     }

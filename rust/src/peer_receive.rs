@@ -8,10 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::Workspace;
+use crate::{Workspace, transfer::MAX_PEER_TRANSFER_BYTES};
 
 const CHUNK: u64 = 1024 * 1024;
-const MAX_TRANSFER_SIZE: u64 = 64 * 1024 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
@@ -196,7 +195,7 @@ fn status(directory: &Workspace, transfer: Transfer) -> Result<Value> {
 }
 
 fn assemble(directory: &Workspace, index: usize, file: &IncomingFile, stage: &Path) -> Result<()> {
-    if file.size > MAX_TRANSFER_SIZE {
+    if file.size > MAX_PEER_TRANSFER_BYTES {
         return Err(problem(413, "A transfer must be at most 64 GiB"));
     }
     if !stage.is_absolute() {
