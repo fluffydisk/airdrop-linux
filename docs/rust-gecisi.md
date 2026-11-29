@@ -16,6 +16,17 @@ cargo test --locked
 
 Kütüphane mevcut paylaşım dizinindeki normal dosyaları okur. Dosya adlarını UTF-8 olarak alır ve mevcut `ad (1).uzantı` davranışını kullanır. Yükleme tamamlanınca dosyayı aynı dosya sistemi üzerinde tek bir bağlantı işlemiyle yayımlar. Dizin tanıtıcısını açık tutar, dosya okurken sembolik bağlantıları izlemez ve eşzamanlı yayınlarda mevcut dosyaların üzerine yazmaz. Geçici dosyalar için Linux'ta `/proc/self/fd` ve çıktı dosya sisteminde sabit bağlantı desteği gerekir. Bu çalışma alanı mevcut uygulama paketlerine henüz bağlanmadı.
 
+## Komut satırından dosya gönderme
+
+Depo kökündeki `airdrop` komutu Rust ile dosya gönderir ve HTTP sunucusuyla aynı `server.env` yapılandırmasını okur. `WATCH_DIR` ile hedef klasörü geçici olarak değiştirebilirsin.
+
+```sh
+./airdrop bir.pdf iki.jpg
+./airdrop --zip bir.pdf iki.jpg
+```
+
+Her dosya için `Shared: dosya-adı` yazılır. Aynı ada sahip dosyalar numaralanır ve zaten paylaşım klasöründe bulunan bir dosya yeniden kopyalanmaz. `--zip` kaynak dosyaların toplamı 100 MiB’a kadar tek bir arşiv oluşturur. `setup` ve `uninstall` işlemlerini mevcut kurulum aracı yürütür.
+
 ## HTTP yüklemesini deneme
 
 `airdrop-http`, Rust dosya çekirdeğini mevcut `PUT /files/{name}` sözleşmesine bağlayan yerel servistir. Geçici bir dizinle başlat.

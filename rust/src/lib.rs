@@ -1,12 +1,14 @@
 //! File storage shared by the Rust application entry points.
 pub mod archive;
 pub mod clipboard;
+pub mod config;
 pub mod gateway;
 pub mod maintenance;
 pub mod notifications;
 pub mod push;
 pub mod snapshot;
 pub mod subscriptions;
+pub mod transfer;
 pub mod trash;
 pub mod ui_assets;
 use std::collections::HashSet;
@@ -362,6 +364,14 @@ impl Workspace {
     }
 
     pub fn publish(&self, name: &str, mut source: impl Read) -> io::Result<StoredFile> {
+        self.publish_with(name, |staged| io::copy(&mut source, staged).map(|_| ()))
+    }
+
+    fn publish_with(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<StoredFile> {
         validate_name(name)?;
         // Keep staging on the same filesystem and resolve it through the held
         // directory descriptor. The temporary file is private and removed on drop.
@@ -378,7 +388,8 @@ impl Workspace {
             Mode::RUSR | Mode::WUSR,
         )?
         .into();
-        let size = io::copy(&mut source, &mut staged)?;
+        write(&mut staged)?;
+        let size = staged.metadata()?.len();
         staged.sync_all()?;
 
         for count in 0..=u32::MAX {

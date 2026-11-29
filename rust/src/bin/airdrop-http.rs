@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use airdrop_workspace::{
-    Workspace, archive, clipboard, gateway, maintenance, notifications, push, shared_path,
+    Workspace, archive, clipboard, config, gateway, maintenance, notifications, push, shared_path,
     subscriptions, trash, ui_assets,
 };
 use axum::body::Body;
@@ -27,8 +27,6 @@ use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
 mod public_api;
 #[path = "airdrop-http/public_explorer.rs"]
 mod public_explorer;
-#[path = "airdrop-http/source_config.rs"]
-mod source_config;
 
 struct Server {
     workspace: Arc<Workspace>,
@@ -66,9 +64,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         false
     };
     let settings = if source {
-        source_config::Settings::load()?
+        config::Settings::load()?
     } else {
-        source_config::Settings::default()
+        config::Settings::default()
     };
     let (directory, port, managed, push_state_dir, maintenance_root, ui_root) = if source {
         if args.len() != 0 {
@@ -94,18 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .mode(0o700)
             .create(&push_state)?;
         let port = settings.text("PORT").as_deref().unwrap_or("6001").parse()?;
-        let maintenance_root = settings
-            .path("AIRDROP_MAINTENANCE_ROOT")
-            .unwrap_or_else(|| {
-                if settings.path("AIRDROP_HOME").is_some() {
-                    root
-                } else {
-                    directory
-                        .parent()
-                        .unwrap_or(std::path::Path::new("."))
-                        .to_path_buf()
-                }
-            });
+        let maintenance_root = settings.maintenance_root(root, &directory);
         (
             directory,
             port,
@@ -264,7 +251,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn file_server_proxy(
-    settings: &source_config::Settings,
+    settings: &config::Settings,
     public_port: u16,
 ) -> Result<gateway::Gateway, Box<dyn std::error::Error>> {
     let port = settings

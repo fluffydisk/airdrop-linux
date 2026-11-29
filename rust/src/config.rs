@@ -42,6 +42,16 @@ impl Settings {
         self.value(name).map(PathBuf::from)
     }
 
+    pub fn maintenance_root(&self, root: PathBuf, share: &Path) -> PathBuf {
+        self.path("AIRDROP_MAINTENANCE_ROOT").unwrap_or_else(|| {
+            if self.path("AIRDROP_HOME").is_some() {
+                root
+            } else {
+                share.parent().unwrap_or(Path::new(".")).to_path_buf()
+            }
+        })
+    }
+
     pub fn root(&self) -> Result<PathBuf, &'static str> {
         let home = std::env::home_dir().ok_or("Could not determine the home directory")?;
         let data = self

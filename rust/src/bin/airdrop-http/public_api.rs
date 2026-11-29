@@ -134,9 +134,7 @@ async fn archive(state: Arc<Server>, request: Request) -> Response {
         Ok(lease) => lease,
         Err(response) => return response,
     };
-    let archive_name = chrono::Local::now()
-        .format("airdrop-%Y%m%d-%H%M%S.zip")
-        .to_string();
+    let archive_name = airdrop_workspace::archive::timestamped_name();
     super::download_files(
         state,
         DownloadRequest {
