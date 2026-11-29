@@ -305,6 +305,11 @@ fn write_response(result: impl Serialize) -> Result<(), Box<dyn std::error::Erro
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("initialize")) && args.len() == 1 {
+        let root = PathBuf::from(args.next().expect("workspace root"));
+        let home = env::home_dir().ok_or("Could not determine the home directory")?;
+        return Ok(airdrop_workspace::initialization::initialize(&root, &home)?);
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("send-stdio")) && args.len() == 0 {
         return write_response(send(read_request()?)?);
     }

@@ -82,6 +82,7 @@ dependencies = [
  "icu_locale_core",
  "mime_guess",
  "native-tls",
+ "openssl",
  "percent-encoding",
  "rustix",
  "rustls-pemfile",

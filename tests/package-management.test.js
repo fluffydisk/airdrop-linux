@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const net = require('node:net');
+const { createECDH } = require('node:crypto');
 const { promisify } = require('node:util');
 const run = promisify(require('node:child_process').execFile);
 const manage = require('../lib/manage');
@@ -20,6 +21,42 @@ test('setup preserves VAPID identity and permissions on repeated initialization'
  const {paths}=await fixture(t);const identity=await fs.readFile(paths.env,'utf8');
  await manage.initialize(paths);assert.equal(await fs.readFile(paths.env,'utf8'),identity);
  assert.equal((await fs.stat(paths.env)).mode & 0o777,0o600);
+});
+test('Rust setup initializes a private workspace once and retains legacy identities', {
+  skip: !process.env.AIRDROP_TEST_RUST_WORKSPACE
+}, async t => {
+ const {directory,home,paths}=await fixture(t);
+ const desktop=path.join(directory,'packaged desktop'), binaries=path.join(desktop,'resources/app/core/bin');
+ await fs.mkdir(binaries,{recursive:true});
+ await fs.copyFile(process.env.AIRDROP_TEST_RUST_WORKSPACE,path.join(binaries,'airdrop-workspace'));
+ const before=await fs.readFile(paths.env);
+ await manage.initialize({...paths,desktop});
+ assert.deepEqual(await fs.readFile(paths.env),before);
+
+ const fresh={...getPaths({home,root:path.join(home,'fresh')}),desktop};
+ await Promise.all(Array.from({length:4},()=>manage.initialize(fresh)));
+ const identity=await fs.readFile(fresh.env,'utf8');
+ const env=Object.fromEntries(identity.trimEnd().split('\n').map(line=>line.split('=')));
+ const p256=createECDH('prime256v1');
+ const privateKey=Buffer.from(env.VAPID_PRIVATE_KEY,'base64url');
+ assert.equal(privateKey.length,32);
+ p256.setPrivateKey(privateKey);
+ assert.equal(p256.getPublicKey().toString('base64url'),env.VAPID_PUBLIC_KEY);
+ assert.equal(env.VAPID_CONTACT_EMAIL,'mailto:example@example.com');
+ assert.equal((await fs.stat(fresh.env)).mode & 0o777,0o600);
+ assert.equal((await fs.stat(fresh.pushState)).mode & 0o777,0o700);
+ assert.deepEqual(await fs.readdir(fresh.config),['server.env']);
+ await manage.initialize(fresh);
+ assert.equal(await fs.readFile(fresh.env,'utf8'),identity);
+
+ const linked={...getPaths({home,root:path.join(home,'linked')}),desktop};
+ await fs.symlink(home,linked.root);
+ await assert.rejects(manage.initialize(linked),/symbolic links/);
+ const bad={...getPaths({home,root:path.join(home,'invalid')}),desktop};
+ await fs.mkdir(bad.config,{recursive:true});
+ await fs.symlink(paths.env,bad.env);
+ await assert.rejects(manage.initialize(bad),/regular file/);
+ assert.deepEqual(await fs.readFile(paths.env),before);
 });
 test('unsafe roots and symlink data roots are rejected',async t=>{
  const {directory,home,paths}=await fixture(t);

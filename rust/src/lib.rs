@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod config;
 pub mod gateway;
 mod guest_share;
+pub mod initialization;
 pub mod maintenance;
 pub mod notifications;
 pub mod push;
