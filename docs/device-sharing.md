@@ -153,6 +153,12 @@ example is in [airdrop-relay.service.example](../systemd/airdrop-relay.service.e
 No managed service is configured/deployed by this repository. It is optional;
 the normal Wi-Fi/free internet wizard does not ask the user to host one.
 
+Build the Rust relay client with `cargo build --release --locked --bin airdrop-relay-client`.
+Set `AIRDROP_RUST_RELAY_CLIENT_BIN` to the absolute path of the binary before
+launching the desktop app from source to use it with the **Managed relay** provider. For a
+relay using a private CA, set `AIRDROP_RELAY_CA_FILE` to the PEM certificate
+bundle. Public relays use the operating system trust store.
+
 ## Validation
 
 ```sh

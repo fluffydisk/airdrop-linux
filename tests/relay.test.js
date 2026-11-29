@@ -2,11 +2,13 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs/promises'), os = require('node:os'), path = require('node:path');
 const http = require('node:http'), https = require('node:https'), crypto = require('node:crypto');
+const net = require('node:net');
 const { execFile, spawn } = require('node:child_process'), { promisify } = require('node:util');
 const { once } = require('node:events');
 const { createInterface } = require('node:readline');
 const { createRelay } = require('../lib/relay-server');
 const { RelayClient } = require('../lib/relay-client');
+const { RustRelayClient } = require('../lib/rust-relay-client');
 const { ShareGateway } = require('../lib/device-share');
 const { relayUrl, proxyHeaders } = require('../lib/relay-protocol');
 const lookup = (host, options, cb) => options.all ? cb(null, [{address:'127.0.0.1',family:4}]) : cb(null, '127.0.0.1', 4);
@@ -43,6 +45,26 @@ async function fixture(t, options={}) {
    port = await listen(relay.server);
  }
  const url='https://relay.test:'+port;
+ const clientBinary = process.env.AIRDROP_TEST_RUST_RELAY_CLIENT;
+ const connections = new Set();
+ if (clientBinary) {
+   // Keep the advertised port while letting the test interrupt the client's TLS connection.
+   const bridge = net.createServer(socket => {
+     const upstream = net.connect(port, '127.0.0.1');
+     connections.add(socket);
+     socket.once('close', () => { connections.delete(socket); upstream.destroy(); });
+     socket.once('error', () => upstream.destroy());
+     upstream.once('error', () => socket.destroy());
+     upstream.once('close', () => socket.destroy());
+     socket.pipe(upstream).pipe(socket);
+   });
+   bridge.listen(port, '127.0.0.2');
+   await once(bridge, 'listening');
+   t.after(async () => {
+     for (const connection of connections) connection.destroy();
+     await new Promise(resolve => bridge.close(resolve));
+   });
+ }
  function request(target, options={}, body) { return new Promise((resolve,reject)=>{
    const req=https.request(target,{ca:cert,lookup,...options},res=>{const chunks=[];res.on('data',c=>chunks.push(c));res.on('error',reject);res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks)}));});
    req.on('error',reject);req.end(body);
@@ -54,11 +76,23 @@ async function fixture(t, options={}) {
  });
  const backendPort=await listen(backend);t.after(()=>{backend.closeAllConnections();backend.close();});
  const gateway=new ShareGateway({backend:'http://127.0.0.1:'+backendPort,secure:true});const target=await gateway.listen();t.after(()=>gateway.close());
+ const deviceKey = crypto.randomBytes(32).toString('base64url');
+ const createClient = overrides => {
+   const config = { url, accessKey, deviceKey, target: target.target, retryDelay: 50,
+     transportOptions: { ca: cert, lookup }, caFile: path.join(dir, 'cert'), connectIp: '127.0.0.2', ...overrides };
+   return clientBinary ? new RustRelayClient(clientBinary, config) : new RelayClient(config);
+ };
  const states=[];let connected;
  const ready=new Promise(r=>{connected=r;});
- const client=new RelayClient({url,accessKey,deviceKey:crypto.randomBytes(32).toString('base64url'),target:target.target,retryDelay:50,transportOptions:{ca:cert,lookup},onState:event=>{states.push(event);if(event.origin){gateway.setOrigin(event.origin);connected(event);}}});
+ const client = createClient({onState:event=>{states.push(event);if(event.origin){gateway.setOrigin(event.origin);connected(event);}}});
  t.after(()=>client.stop());client.start();await ready;
- return {client,gateway,url,request,states,cert,accessKey};
+ const dropConnection = () => {
+   if (clientBinary) {
+     for (const connection of connections) connection.destroy();
+   } else client.control.destroy();
+ };
+ const headers = { authorization: 'Bearer ' + accessKey, 'x-airdrop-device': deviceKey };
+ return {client,gateway,url,request,states,cert,accessKey,headers,dropConnection,createClient};
 }
 test('TLS reverse tunnel pairs a browser, streams uploads/downloads and revokes access on disconnect', {timeout:20000}, async t=>{
  const f=await fixture(t), origin=f.gateway.origin;
@@ -72,21 +106,50 @@ test('TLS reverse tunnel pairs a browser, streams uploads/downloads and revokes 
  assert.equal(uploaded.status,200);assert.deepEqual(uploaded.body,payload);
  assert.equal((await f.request(origin+'/file',{headers:{cookie,origin:'https://evil.test'}})).status,403);
  assert.equal((await f.request(origin+'/pair/',{method:'POST',headers:{origin},body:''},JSON.stringify({token:'wrong'}))).status,403);
- f.client.stop();await new Promise(r=>setTimeout(r,30));
+ await f.client.stop();await new Promise(r=>setTimeout(r,30));
  assert.equal((await f.request(origin+'/file',{headers:{cookie}})).status,503);
 });
 test('relay denies untrusted TLS and wrong registration keys; reconnect restores the same workspace', {timeout:20000},async t=>{
  const f=await fixture(t);
  const denied=await f.request(f.url+'/v1/control',{method:'POST',headers:{authorization:'Bearer wrong','x-airdrop-device':crypto.randomBytes(32).toString('base64url')}});
  assert.equal(denied.status,401);
- const duplicate = await f.request(f.url+'/v1/control', {method:'POST',headers:f.client.headers});
+ const duplicate = await f.request(f.url+'/v1/control', {method:'POST',headers:f.headers});
  assert.equal(duplicate.status,409);
  await assert.rejects(new Promise((resolve,reject)=>{const req=https.get(f.url+'/health',{lookup},resolve);req.on('error',reject);}),/self-signed/);
- const origin=f.gateway.origin;f.client.control.destroy();
+ const origin=f.gateway.origin;f.dropConnection();
  for(let i=0;i<100 && f.states.filter(s=>s.origin).length<2;i++)await new Promise(r=>setTimeout(r,20));
  assert.ok(f.states.some(s=>s.status==='reconnecting'));assert.equal(f.states.filter(s=>s.origin).length,2);assert.equal(f.gateway.origin,origin);
  const health=await f.request(origin+'/push/health',{headers:{authorization:'Bearer '+f.gateway.token}});
  assert.equal(health.status,200);assert.equal(JSON.parse(health.body).share,true);
+});
+
+test('Rust relay client rejects an untrusted certificate and reports denied access', {
+  skip: !process.env.AIRDROP_TEST_RUST_RELAY_CLIENT,
+  timeout: 10000
+}, async t => {
+  const f = await fixture(t);
+  const stateAfterConnecting = async (options) => {
+    let resolve;
+    const state = new Promise(done => { resolve = done; });
+    const client = f.createClient({
+      deviceKey: crypto.randomBytes(32).toString('base64url'),
+      ...options,
+      onState: event => { if (event.status !== 'connecting') resolve(event); }
+    });
+    t.after(() => client.stop());
+    client.start();
+    try {
+      return await state;
+    } finally {
+      await client.stop();
+    }
+  };
+  const untrusted = await stateAfterConnecting({ caFile: null });
+  assert.equal(untrusted.status, 'reconnecting');
+  assert.equal(untrusted.origin, undefined);
+  const denied = await stateAfterConnecting({ accessKey: 'wrong' });
+  assert.equal(denied.status, 'error');
+  assert.match(denied.message, /access was denied/);
 });
 test('relay configuration requires HTTPS and strips dynamic hop headers',()=>{
  for(const url of ['http://example.com','https://user:pass@example.com','https://example.com/path','https://example.com/#secret'])assert.throws(()=>relayUrl(url));
@@ -106,7 +169,7 @@ test('automatic enrollment issues a device-scoped credential and enforces rate l
  assert.equal(await enrollDevice({url:f.url,deviceKey:a,transportOptions:{ca:f.cert,lookup}}),key);
  const limited=await f.request(f.url+'/v1/enroll',{method:'POST',headers});assert.equal(limited.status,429);
  const {deviceId}=require('../lib/relay-protocol');
- const events=[];const client=new RelayClient({url:f.url,accessKey:key,deviceKey:a,target:'http://127.0.0.1:1',transportOptions:{ca:f.cert,lookup},onState:e=>events.push(e)});t.after(()=>client.stop());client.start();
+ const events=[];const client=f.createClient({accessKey:key,deviceKey:a,target:'http://127.0.0.1:1',onState:e=>events.push(e)});t.after(()=>client.stop());client.start();
  for(let i=0;i<100&&!events.some(e=>e.origin);i++)await new Promise(r=>setTimeout(r,10));
  assert.equal(new URL(events.find(e=>e.origin).origin).hostname,deviceId(a)+'.relay.test');
 });

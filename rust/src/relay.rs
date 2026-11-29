@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
@@ -18,7 +17,7 @@ use hyper::service::service_fn;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -26,6 +25,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, interval_at, timeout};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::sync::CancellationToken;
+
+use crate::relay_protocol::{device_id, hex, valid_device_key, valid_request_id};
 
 const MAX_SESSIONS: usize = 100;
 const MAX_REQUESTS: usize = 64;
@@ -90,7 +91,7 @@ impl Config {
             .strip_prefix(b"Bearer ")?;
         let authorized = bool::from(bearer.ct_eq(self.access_key.as_bytes()))
             || (self.enrollment && bool::from(bearer.ct_eq(self.device_token(secret).as_bytes())));
-        authorized.then(|| hex(&Sha256::digest(secret)[..16]))
+        authorized.then(|| device_id(secret))
     }
 }
 
@@ -361,12 +362,7 @@ impl Relay {
             .uri()
             .path_and_query()
             .and_then(|path| path.as_str().strip_prefix("/v1/tunnel/"))
-            .filter(|id| {
-                id.len() == 48
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-            })
+            .filter(|id| valid_request_id(id))
         else {
             return rejected();
         };
@@ -526,18 +522,5 @@ fn proxy_headers(headers: &mut HeaderMap) {
 
 fn device_secret(headers: &HeaderMap) -> Option<&str> {
     let secret = headers.get("x-airdrop-device")?.to_str().ok()?;
-    (secret.len() == 43
-        && secret
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
-    .then_some(secret)
-}
-
-fn hex(bytes: impl AsRef<[u8]>) -> String {
-    let bytes = bytes.as_ref();
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(&mut hex, "{byte:02x}").expect("formatting a string cannot fail");
-    }
-    hex
+    valid_device_key(secret).then_some(secret)
 }

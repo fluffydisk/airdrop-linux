@@ -7,6 +7,8 @@ pub mod maintenance;
 pub mod notifications;
 pub mod push;
 pub mod relay;
+pub mod relay_client;
+mod relay_protocol;
 pub mod snapshot;
 pub mod subscriptions;
 pub mod transfer;
