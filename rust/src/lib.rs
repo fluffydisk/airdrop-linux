@@ -7,6 +7,7 @@ pub mod push;
 pub mod snapshot;
 pub mod subscriptions;
 pub mod trash;
+pub mod ui_assets;
 use std::collections::HashSet;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read};
@@ -68,10 +69,16 @@ impl Workspace {
                 "invalid shared path",
             ));
         }
-        let root = self.descriptor_path().canonicalize()?;
-        let mut directory = self.directory.try_clone()?;
         for name in relative.split('/') {
             validate_name(name)?;
+        }
+        self.open_subdirectory(relative.split('/'))
+    }
+
+    fn open_subdirectory<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> io::Result<Self> {
+        let root = self.descriptor_path().canonicalize()?;
+        let mut directory = self.directory.try_clone()?;
+        for name in names {
             directory = fs::openat(
                 &directory,
                 name,

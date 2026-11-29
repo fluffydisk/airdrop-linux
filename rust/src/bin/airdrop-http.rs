@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 
 use airdrop_workspace::{
     Workspace, archive, clipboard, maintenance, notifications, push, shared_path, subscriptions,
-    trash,
+    trash, ui_assets,
 };
 use axum::body::Body;
-use axum::extract::{Path, State, rejection::PathRejection};
+use axum::extract::{Path, Request, State, rejection::PathRejection};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::json;
@@ -25,6 +25,7 @@ use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
 struct Server {
     workspace: Arc<Workspace>,
     workspace_path: PathBuf,
+    ui_root: Option<PathBuf>,
     authority: String,
     directory_identity: String,
     origin: String,
@@ -115,6 +116,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         directory_identity: workspace.directory_identity()?,
         workspace,
         workspace_path: directory,
+        ui_root: std::env::var_os("AIRDROP_UI_DIR")
+            .filter(|root| !root.is_empty())
+            .map(PathBuf::from),
         origin: format!("http://{authority}"),
         authority,
         file_operations: Arc::new(Semaphore::new(8)),
@@ -144,6 +148,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(
         listener,
         Router::new()
+            .route("/ui", any(static_ui))
+            .route("/ui/", any(static_ui))
+            .route("/ui/{*path}", any(static_ui))
             .route("/health", get(health))
             .route("/vapid-public-key", get(vapid_public_key_response))
             .route("/files/{name}", put(upload))
@@ -179,6 +186,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await?;
     Ok(())
+}
+
+async fn static_ui(State(state): State<Arc<Server>>, request: Request) -> Response {
+    if let Some(response) = reject_request(&state, request.headers(), request.uri()) {
+        return response;
+    }
+    let Some(root) = state.ui_root.clone() else {
+        return problem(StatusCode::NOT_FOUND, "Application resource unavailable");
+    };
+    ui_assets::serve(root, request).await
 }
 
 async fn health(State(state): State<Arc<Server>>, headers: HeaderMap, uri: Uri) -> Response {

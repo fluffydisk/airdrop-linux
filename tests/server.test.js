@@ -162,7 +162,7 @@ test('cancelled archive stream releases sources and subsequent downloads work', 
   assert.equal(await archive.file('next.txt').async('string'), 'next');
 });
 
-test('managed Rust watcher delivers stable files over HTTPS and expires only stale subscriptions', {
+test('managed Rust serves UI assets and delivers stable files over HTTPS', {
   skip: !process.env.AIRDROP_TEST_RUST_HTTP, timeout: 10000
 }, async t => {
   const { execFileSync, spawn } = require('node:child_process');
@@ -174,6 +174,12 @@ test('managed Rust watcher delivers stable files over HTTPS and expires only sta
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const share = path.join(root, 'share');
   await fs.mkdir(share);
+  const ui = path.join(root, 'app-ui');
+  await fs.mkdir(path.join(ui, 'vendor'), { recursive: true });
+  await fs.writeFile(path.join(ui, 'index.html'), '<!doctype html><title>Airdrop</title>');
+  await fs.writeFile(path.join(ui, 'vendor', 'app.js'), 'window.ready = true;');
+  await fs.writeFile(path.join(ui, '.private'), 'private');
+  await fs.symlink(path.join(ui, '.private'), path.join(ui, 'shortcut.txt'));
   const nested = path.join(share, 'Belgeler');
   await fs.mkdir(nested);
   await fs.writeFile(path.join(nested, 'mevcut.txt'), 'existing');
@@ -221,7 +227,7 @@ test('managed Rust watcher delivers stable files over HTTPS and expires only sta
     env: { ...process.env, VAPID_PUBLIC_KEY: publicKey, VAPID_PRIVATE_KEY: privateKey,
       VAPID_CONTACT_EMAIL: subject, SSL_CERT_FILE: certificate,
       AIRDROP_RUST_HTTP_BIN: process.env.AIRDROP_TEST_RUST_HTTP, AIRDROP_RUST_UPLOAD_PORT: '',
-      WATCH_DIR: share, AIRDROP_STATE_DIR: root, AIRDROP_HOME: root, PORT: '0' },
+      WATCH_DIR: share, AIRDROP_STATE_DIR: root, AIRDROP_HOME: root, AIRDROP_UI_DIR: ui, PORT: '0' },
     stdio: ['ignore', 'pipe', 'inherit']
   });
   const exited = once(child, 'exit');
@@ -236,7 +242,50 @@ test('managed Rust watcher delivers stable files over HTTPS and expires only sta
     })(),
     exited.then(() => { throw Error('Managed gateway exited early'); })
   ]);
-  const api = `http://127.0.0.1:${port}/push`;
+  const base = `http://127.0.0.1:${port}`;
+  const redirect = await fetch(base + '/ui?lang=tr', { redirect: 'manual' });
+  assert.equal(redirect.status, 301);
+  assert.equal(redirect.headers.get('location'), '/ui/?lang=tr');
+  const index = await fetch(base + '/ui/');
+  assert.equal(index.status, 200);
+  assert.match(index.headers.get('content-type'), /^text\/html/);
+  assert.equal(index.headers.get('cache-control'), 'no-cache');
+  assert.equal(await index.text(), '<!doctype html><title>Airdrop</title>');
+
+  const scriptUrl = base + '/ui/vendor/app.js';
+  const head = await fetch(scriptUrl, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.match(head.headers.get('content-type'), /javascript/);
+  assert.equal(head.headers.get('content-length'), '20');
+  assert.equal(await head.text(), '');
+  const modified = head.headers.get('last-modified');
+  const etag = head.headers.get('etag');
+  assert.ok(modified && etag);
+  for (const headers of [{ 'if-modified-since': modified }, { 'if-none-match': etag }]) {
+    const unchanged = await fetch(scriptUrl, { headers });
+    assert.equal(unchanged.status, 304);
+    assert.equal(unchanged.headers.get('etag'), etag);
+  }
+  const range = await fetch(scriptUrl, { headers: { range: 'bytes=0-5' } });
+  assert.equal(range.status, 206);
+  assert.equal(range.headers.get('content-range'), 'bytes 0-5/20');
+  assert.equal(await range.text(), 'window');
+  const freshRange = await fetch(scriptUrl, { headers: { range: 'bytes=0-5', 'if-range': modified } });
+  assert.equal(freshRange.status, 206);
+  assert.equal(await freshRange.text(), 'window');
+  const staleRange = await fetch(scriptUrl, { headers: { range: 'bytes=0-5', 'if-range': '"old"' } });
+  assert.equal(staleRange.status, 200);
+  assert.equal(await staleRange.text(), 'window.ready = true;');
+  assert.equal((await fetch(scriptUrl, { headers: { 'if-match': '"old"' } })).status, 412);
+  for (const [name, status] of [['.private', 403], ['%2Eprivate', 403], ['shortcut.txt', 404], ['missing.txt', 404]]) {
+    assert.equal((await fetch(base + '/ui/' + name)).status, status);
+  }
+  const write = await fetch(base + '/ui/index.html', { method: 'PUT', body: 'overwrite' });
+  assert.equal(write.status, 405);
+  assert.equal(write.headers.get('allow'), 'GET, HEAD');
+  assert.equal(await fs.readFile(path.join(ui, 'index.html'), 'utf8'), '<!doctype html><title>Airdrop</title>');
+
+  const api = base + '/push';
   const register = subscription => fetch(api + '/subscribe', {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify(subscription)
