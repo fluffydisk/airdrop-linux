@@ -10,15 +10,24 @@ use crate::{StoredFile, Workspace, numbered_name, same_file, validate_name};
 
 impl Workspace {
     pub fn send_file(&self, source: &Path) -> io::Result<StoredFile> {
+        self.send_file_with_status(source).map(|(stored, _)| stored)
+    }
+
+    pub fn send_file_with_status(&self, source: &Path) -> io::Result<(StoredFile, bool)> {
         let name = file_name(source)?;
         let file = open_source(source)?;
         let original = rustix::fs::fstat(&file)?;
         match rustix::fs::statat(&self.directory, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(current) if same_file(&original, &current) => Ok(StoredFile {
-                name: name.into(),
-                size: file.metadata()?.len(),
-            }),
-            Ok(_) | Err(rustix::io::Errno::NOENT) => self.publish(name, file),
+            Ok(current) if same_file(&original, &current) => Ok((
+                StoredFile {
+                    name: name.into(),
+                    size: file.metadata()?.len(),
+                },
+                true,
+            )),
+            Ok(_) | Err(rustix::io::Errno::NOENT) => {
+                self.publish(name, file).map(|stored| (stored, false))
+            }
             Err(error) => Err(error.into()),
         }
     }

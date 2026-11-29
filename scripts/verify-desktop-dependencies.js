@@ -18,10 +18,10 @@ function verifyCore(directory) {
   load('./core/lib/device-share');
   load('./core/lib/rust-share-gateway');
   load('./core/lib/rust-relay-client');
-  const { bundledRustBinary } = load('./core/lib/rust-runtime');
-  const binaries = ['airdrop-http', 'airdrop-share-gateway', 'airdrop-relay-client']
+  const { bundledRustBinary, desktopRustBinaries } = load('./core/lib/rust-runtime');
+  const binaries = desktopRustBinaries
     .filter(name => bundledRustBinary(path.resolve(directory, 'core'), name));
-  if (binaries.length !== 0 && binaries.length !== 3) throw Error('Incomplete set of bundled Rust services');
+  if (binaries.length !== 0 && binaries.length !== desktopRustBinaries.length) throw Error('Incomplete set of bundled Rust services');
 }
 if (require.main === module) {
   const directory = process.argv[2] || path.resolve(__dirname, `../desktop/out/Airdrop-linux-${process.arch}/resources/app`);

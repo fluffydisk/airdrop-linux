@@ -5,6 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const explorer = require('./core/lib/explorer');
 const { operation } = require('./core/lib/maintenance');
+const { execFile } = require('node:child_process');
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { validName, rootDirectory } = require('./core/lib/files');
@@ -14,6 +15,7 @@ const { readSharedClipboard, writeSharedClipboard, validateText, readClipboardFi
 const { workspaceUrl, checkConnection } = require('./connection');
 const { openFolder, dragFiles, withPortalFiles, retrieveClipboardFiles } = require('./file-integration');
 const { bundledRustBinary } = require('./core/lib/rust-runtime');
+const rustWorkspace = bundledRustBinary(path.join(__dirname, 'core'), 'airdrop-workspace');
 for (const [variable, name] of [
   ['AIRDROP_RUST_SHARE_GATEWAY_BIN', 'airdrop-share-gateway'],
   ['AIRDROP_RUST_RELAY_CLIENT_BIN', 'airdrop-relay-client']
@@ -99,6 +101,24 @@ const shareDir = process.env.AIRDROP_SHARE_DIR || paths.files;
 let window, tray, timer, quitting = false, sending = false;
 let state = { status: 'offline', label: 'Checking services…' };
 const allowedPaths = new Set();
+
+async function sendToWorkspace(sources, zip, destination) {
+  if (rustWorkspace) {
+    const input = JSON.stringify({ root: path.resolve(shareDir), maintenanceRoot: paths.root, destination, sources, zip });
+    return new Promise((resolve, reject) => {
+      const child = execFile(rustWorkspace, ['send-stdio'], { maxBuffer: 2 * 1024 * 1024 }, (error, stdout, stderr) => {
+        if (error) return reject(Error(stderr.trim() || 'The Rust file transfer could not complete.', { cause: error }));
+        try { resolve(JSON.parse(stdout)); }
+        catch (cause) { reject(Error('The Rust file transfer returned an invalid result.', { cause })); }
+      });
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    });
+  }
+  const target = await explorer.directory(shareDir, destination);
+  try { return await sendFiles(target.path, sources, zip, { anchored: true }); }
+  finally { await target.close(); }
+}
 
 function ownWindow(event) {
   if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('Invalid IPC sender');
@@ -306,11 +326,7 @@ function registerIpc() {
     if (sending) throw new Error('A transfer is already running');
     if (!Array.isArray(sources) || !sources.length || sources.length > 1000 || !sources.every(file => allowedPaths.has(file)) || typeof zip !== 'boolean') throw new Error('Choose files first');
     sending = true;
-    try {
-      const target = await explorer.directory(shareDir, destination);
-      try { return await sendFiles(target.path, sources, zip, { anchored: true }); }
-      finally { await target.close(); }
-    }
+    try { return await sendToWorkspace(sources, zip, destination); }
     finally { sending = false; }
   });
   ipcMain.handle('airdrop:describe', async (event, sources) => {
@@ -343,13 +359,10 @@ function registerIpc() {
       paste: async () => {
         const sources = await readClipboardFiles(clipboard, {retrieveFiles: distribution.source === 'flatpak' ? retrieveClipboardFiles : undefined});
         if (sources) {
-          const target = await explorer.directory(shareDir, payload.directory || '');
-          try {
-            const results = await sendFiles(target.path, sources, false, { anchored:true });
-            const failed = results.filter(item => !item.ok);
-            if (failed.length) throw new Error('Some clipboard files could not be copied. Use Choose files to grant access: ' + failed.map(item => item.name).join(', '));
-            return results;
-          } finally { await target.close(); }
+          const results = await sendToWorkspace(sources, false, payload.directory || '');
+          const failed = results.filter(item => !item.ok);
+          if (failed.length) throw new Error('Some clipboard files could not be copied. Use Choose files to grant access: ' + failed.map(item => item.name).join(', '));
+          return results;
         }
         const file = await readClipboardFile(clipboard, nativeImage);
         return explorer.upload(shareDir, payload.directory || '', file.name, Readable.from([file.data]));

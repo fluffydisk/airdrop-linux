@@ -2,24 +2,24 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const { desktopRustBinaries } = require('../lib/rust-runtime');
 const root = path.resolve(__dirname, '..');
 const target = path.join(root, 'desktop/core');
 const args = process.argv.slice(2);
 if (args.length > 1 || (args.length && args[0] !== '--with-rust')) throw Error('Usage: prepare-desktop.js [--with-rust]');
-const rustBinaries = ['airdrop-http', 'airdrop-share-gateway', 'airdrop-relay-client'];
 const bin = path.join(target, 'bin');
 if (args.length) {
   if (process.platform !== 'linux') throw Error('The Rust desktop services require Linux');
   const cargoTarget = path.join(root, 'target');
   execFileSync('cargo', ['build', '--locked', '--release', '--target-dir', cargoTarget,
-    ...rustBinaries.flatMap(name => ['--bin', name])], { cwd: root, stdio: 'inherit' });
+    ...desktopRustBinaries.flatMap(name => ['--bin', name])], { cwd: root, stdio: 'inherit' });
   fs.mkdirSync(bin, { recursive: true });
-  for (const name of rustBinaries) {
+  for (const name of desktopRustBinaries) {
     fs.copyFileSync(path.join(cargoTarget, 'release', name), path.join(bin, name));
     fs.chmodSync(path.join(bin, name), 0o755);
   }
 } else {
-  for (const name of rustBinaries) fs.rmSync(path.join(bin, name), { force: true });
+  for (const name of desktopRustBinaries) fs.rmSync(path.join(bin, name), { force: true });
 }
 fs.mkdirSync(path.join(target, 'lib'), { recursive: true });
 fs.mkdirSync(path.join(target, 'ui'), { recursive: true });
