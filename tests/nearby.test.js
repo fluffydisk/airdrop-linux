@@ -2,7 +2,7 @@
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs/promises'), os = require('node:os'), path = require('node:path'), crypto = require('node:crypto');
 const { Nearby, code } = require('../lib/nearby');
-const { CHUNK, hash } = require('../lib/peer-store');
+const { CHUNK, hash, runPeerWorker } = require('../lib/peer-store');
 const { interfaces } = require('../lib/sharing/addresses');
 async function fixture(t, options = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airdrop-nearby-'));
@@ -34,10 +34,34 @@ test('a paired on-link endpoint reconnects after sender restart with discovery d
   t.after(async () => { await a.stop(); await b.stop(); await fs.rm(root, { recursive: true, force: true }); });
   a.peers.set(b.id, { id: b.id, addresses: [address], address, port: b.port, name: 'Cached receiver', online: true });
   await a.pair(b.id); const identity = a.id; await a.stop();
-  a = await new Nearby(options).initialize(); await a.refresh();
+  const identityFile = path.join(options.directory, 'identity.json');
+  const original = await fs.readFile(identityFile);
+  a = await new Nearby({ ...options, rustWorkspace: process.env.AIRDROP_TEST_RUST_WORKSPACE }).initialize(); await a.refresh();
   assert.equal(a.id, identity); assert.equal(a.peers.get(b.id).online, true);
+  assert.deepEqual(await fs.readFile(identityFile), original);
   assert.equal(a.peers.get(b.id).source, 'hint');
   const server = a.server; await a.configure({ name: 'Renamed without dropping TLS' }); assert.equal(a.server, server);
+});
+test('Rust nearby profile chooses one private identity during concurrent first launch', {
+  skip: !process.env.AIRDROP_TEST_RUST_WORKSPACE
+}, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airdrop-peer-profile-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const parent = path.join(root, 'data'), alias = path.join(root, 'alias');
+  await fs.mkdir(parent);
+  await fs.symlink(parent, alias);
+  const directory = path.join(alias, 'nearby');
+  const load = () => runPeerWorker(process.env.AIRDROP_TEST_RUST_WORKSPACE, 'peer-profile-stdio', { action: 'load', directory });
+  const [a, b] = await Promise.all([load(), load()]);
+  assert.equal(a.id, b.id);
+  assert.deepEqual(a.identity, b.identity);
+  assert.equal(hash(new crypto.X509Certificate(a.identity.cert).raw), a.id);
+  const file = path.join(directory, 'identity.json');
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  assert.deepEqual(await fs.readdir(directory), ['identity.json']);
+  await fs.writeFile(file, '{invalid');
+  await assert.rejects(load(), /Invalid nearby profile data/);
+  assert.equal(await fs.readFile(file, 'utf8'), '{invalid');
 });
 test('two independent TLS instances pair, transfer Unicode/empty/duplicate files and persist trust', async t => {
   const { a, b, root, connect } = await fixture(t);

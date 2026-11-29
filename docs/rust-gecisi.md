@@ -84,6 +84,8 @@ Rust ikilileriyle hazırlanan masaüstünde alıcı, kesilmiş aktarımın diskt
 
 Gönderen, dosya listesini, boyutları ve SHA-256 değerlerini Rust’ta hazırlar. Gönderimden önce ve son doğrulama isteğinden hemen önce dosya kimliği kontrol edilir. Dosya değişirse aktarım durur. Önceki aktarımı sürdürmek için dosya listesi ile içerik özetleri aktarım günlüğündekilerle eşleşmelidir.
 
+Rust, cihazın TLS kimliğini `identity.json` dosyasından yükler veya ilk çalıştırmada oluşturur. Güvenilen cihaz ve eşleşme ayarlarını mevcut `trusted.json` biçiminde saklar. Mevcut sertifika ve özel anahtar kullanıldığı için cihaz parmak izi korunur.
+
 ## Geçiş sırası
 
 Masaüstünün QR eşleştirmesini, çalışma alanı HTTP geçidini ve misafir paylaşımını Rust üzerinden denemek için `cargo build --release --locked --bin airdrop-share-gateway` çalıştır. Masaüstünü kaynak koddan başlatırken `AIRDROP_RUST_SHARE_GATEWAY_BIN` değerini derlenen ikilinin mutlak yoluna ayarla. Bu seçim yerel ağ ve HTTPS rölesi üzerinden kurulan oturumlarda geçerlidir. Misafir oturumu ve dosya akışları Rust sürecinde çalışır. Rust, misafirlerden gelen yüklemeleri her davet için oluşturulan ayrı klasöre kaydeder. Masaüstü arayüzü seçilen dosyaları Rust’a iletir ve dönen davetle QR kodunu oluşturur.
