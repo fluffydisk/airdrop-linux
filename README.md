@@ -268,7 +268,7 @@ paste-clipboard              # Send the local Linux clipboard to the server
 copy-clipboard               # Copy the server clipboard into the local Linux clipboard
 ```
 
-From a source checkout, use `./airdrop file.pdf` or `./airdrop --zip one.pdf two.jpg` to send files with the Rust CLI. It reads the same `server.env` as the Rust source server.
+From a source checkout, use `./airdrop file.pdf` or `./airdrop --zip one.pdf two.jpg` to send files with the Rust CLI. Use `./airdrop paste-clipboard` and `./airdrop copy-clipboard` to sync text with the local Wayland or X11 clipboard. The Rust CLI reads the same `server.env` as the Rust source server.
 
 When a completed file arrives or a shared file changes, subscribed devices receive a push notification. Existing files form a quiet baseline on service startup. Files written through dufs are observed after their size and timestamps remain stable for 1.6 seconds; a long pause during an external write can still look complete. The new API and CLI publish files atomically. Tapping the notification opens the file prompt with **Accept** and **Reject** actions.
 

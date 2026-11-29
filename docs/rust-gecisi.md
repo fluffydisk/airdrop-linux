@@ -27,6 +27,15 @@ Depo kökündeki `airdrop` komutu Rust ile dosya gönderir ve HTTP sunucusuyla a
 
 Her dosya için `Shared: dosya-adı` yazılır. Aynı ada sahip dosyalar numaralanır ve zaten paylaşım klasöründe bulunan bir dosya yeniden kopyalanmaz. `--zip` kaynak dosyaların toplamı 100 MiB’a kadar tek bir arşiv oluşturur. `setup` ve `uninstall` işlemlerini mevcut kurulum aracı yürütür.
 
+Grafik oturumunda yerel ve ortak pano arasında metin aktarmak için aynı komutu kullanabilirsin.
+
+```sh
+./airdrop paste-clipboard
+./airdrop copy-clipboard
+```
+
+`paste-clipboard` yerel panoyu ortak panoya, `copy-clipboard` ortak panoyu yerel panoya aktarır. Komutlar Wayland’da `wl-paste` ve `wl-copy`, X11’de `xclip` veya `xsel` kullanır. Ortak pano, UTF-8 metin ve 1 MiB sınırını HTTP sunucusuyla paylaşır.
+
 ## HTTP yüklemesini deneme
 
 `airdrop-http`, Rust dosya çekirdeğini mevcut `PUT /files/{name}` sözleşmesine bağlayan yerel servistir. Geçici bir dizinle başlat.
