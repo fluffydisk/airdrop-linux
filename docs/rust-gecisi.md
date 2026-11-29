@@ -88,6 +88,8 @@ Rust ikilileriyle hazırlanan masaüstünde alıcı, gelen parçanın boyutunu v
 
 Gönderen, dosya listesini, boyutları ve SHA-256 değerlerini Rust’ta hazırlar. Gönderimden önce ve son doğrulama isteğinden hemen önce dosya kimliği kontrol edilir. Dosya değişirse aktarım durur. Önceki aktarımı sürdürmek için dosya listesi ile içerik özetleri aktarım günlüğündekilerle eşleşmelidir.
 
+Rust, gönderenin geçmişini aynı `outgoing.json` biçiminde okur ve kaydeder. Bu geçmiş dosyası 31 MiB ile sınırlıdır. Uygulama yeniden başladığında hazırlık, bekleme veya gönderim aşamasında kalan kayıtlar kesildi olarak görünür. Aynı aktarımı yeniden denemek için dosya yolları ve dosya listesi korunur.
+
 Rust, cihazın TLS kimliğini `identity.json` dosyasından yükler veya ilk çalıştırmada oluşturur. Güvenilen cihaz ve eşleşme ayarlarını mevcut `trusted.json` biçiminde saklar. Mevcut sertifika ve özel anahtar kullanıldığı için cihaz parmak izi korunur.
 
 ## Geçiş sırası

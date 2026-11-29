@@ -13,7 +13,7 @@ use openssl::x509::{
     extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
@@ -21,13 +21,27 @@ use crate::Workspace;
 
 const IDENTITY: &str = "identity.json";
 const TRUSTED: &str = "trusted.json";
+const OUTGOING: &str = "outgoing.json";
 const SETTINGS_LIMIT: u64 = 16 * 1024 * 1024;
+const OUTGOING_LIMIT: u64 = 31 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "kebab-case")]
 pub enum Request {
-    Load { directory: PathBuf },
-    SaveTrusted { directory: PathBuf, settings: Value },
+    Load {
+        directory: PathBuf,
+    },
+    SaveTrusted {
+        directory: PathBuf,
+        settings: Value,
+    },
+    LoadOutgoing {
+        directory: PathBuf,
+    },
+    SaveOutgoing {
+        directory: PathBuf,
+        transfers: Vec<Map<String, Value>>,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -69,22 +83,53 @@ pub fn execute(request: Request) -> io::Result<Value> {
         } => {
             check_settings(&settings)?;
             let profile = Workspace::open(&directory)?;
-            let destination = profile.descriptor_path().join(TRUSTED);
-            match fs::symlink_metadata(&destination) {
-                Ok(info) if !info.is_file() => {
-                    return Err(invalid("Nearby settings must be a regular file"));
+            replace_private(&profile, TRUSTED, &settings, SETTINGS_LIMIT)?;
+            Ok(Value::Null)
+        }
+        Request::LoadOutgoing { directory } => {
+            let profile = Workspace::open(&directory)?;
+            let mut transfers: Vec<Map<String, Value>> =
+                read(&profile, OUTGOING, OUTGOING_LIMIT)?.unwrap_or_default();
+            for transfer in &mut transfers {
+                if matches!(
+                    transfer.get("status").and_then(Value::as_str),
+                    Some("preparing" | "sending" | "waiting")
+                ) {
+                    transfer.insert("status".into(), json!("interrupted"));
                 }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
             }
-            write_private(&profile, &settings, SETTINGS_LIMIT)?
-                .persist(destination)
-                .map_err(|error| error.error)?;
-            profile.directory.sync_all()?;
+            Ok(json!(transfers))
+        }
+        Request::SaveOutgoing {
+            directory,
+            transfers,
+        } => {
+            let profile = Workspace::open(&directory)?;
+            replace_private(&profile, OUTGOING, &transfers, OUTGOING_LIMIT)?;
             Ok(Value::Null)
         }
     }
+}
+
+fn replace_private(
+    profile: &Workspace,
+    name: &str,
+    value: &impl Serialize,
+    limit: u64,
+) -> io::Result<()> {
+    let destination = profile.descriptor_path().join(name);
+    match fs::symlink_metadata(&destination) {
+        Ok(info) if !info.is_file() => {
+            return Err(invalid("Nearby profile entry must be a regular file"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    write_private(profile, value, limit)?
+        .persist(destination)
+        .map_err(|error| error.error)?;
+    profile.directory.sync_all()
 }
 
 fn check_settings(settings: &Value) -> io::Result<()> {

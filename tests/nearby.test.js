@@ -239,10 +239,22 @@ test('valid completed files and chunks survive sender/receiver restart without r
   const interrupt = s => { if (!stopped && s.currentFile === 'large.bin' && s.fileBytes >= CHUNK) { stopped = true; a.cancel(s.id); } };
   a.on('progress', interrupt);
   const sent = await a.send(b.id, [first, large]); assert.equal(sent.status, 'cancelled');
-  a.removeListener('progress', interrupt); await a.stop(); await b.stop(); await a.initialize(); await b.initialize(); connect();
+  a.removeListener('progress', interrupt); await a.stop(); await b.stop();
+  const journal = path.join(a.directory, 'outgoing.json');
+  const [saved] = JSON.parse(await fs.readFile(journal, 'utf8'));
+  saved.files = saved.files.map(({ name, size, hash }) => ({ name, size, hash }));
+  saved.status = 'sending';
+  saved.previousVersionMetadata = { retained: true };
+  await fs.writeFile(journal, JSON.stringify([saved]));
+  await a.initialize(); await b.initialize(); connect();
+  assert.equal((await a.snapshot()).outgoing[0].status, 'interrupted');
   let uploaded = 0; const chunk = b.store.chunk.bind(b.store); b.store.chunk = (...args) => { uploaded += args[4].length; return chunk(...args); };
   const resumed = await a.send(b.id, [], sent.id); assert.equal(resumed.status, 'complete', resumed.error);
   assert.equal(uploaded, 2 * CHUNK); assert.equal((await fs.readdir(b.store.inbox)).length, 2);
+  const [updated] = JSON.parse(await fs.readFile(journal, 'utf8'));
+  assert.deepEqual(updated.previousVersionMetadata, { retained: true });
+  assert.deepEqual(updated.sources, [first, large]);
+  assert.equal((await fs.stat(journal)).mode & 0o777, 0o600);
 });
 test('two concurrent transfers are bounded, receive permission is opt-in and forgetting revokes access', async t => {
   const { a, b, root } = await fixture(t); await a.pair(b.id);
