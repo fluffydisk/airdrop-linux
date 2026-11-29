@@ -120,14 +120,14 @@ function checkOrigin(req, res, next) {
 
 function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
   stateDir = process.env.AIRDROP_STATE_DIR || getPaths().pushState, sendNotification = (sub, data) => webpush.sendNotification(sub, data),
-  rustUploadPort = process.env.AIRDROP_RUST_UPLOAD_PORT, managed = false, watch = true, stableMs = 1600, logger = console, maintenanceRoot = process.env.AIRDROP_HOME || path.dirname(watchDir) } = {}) {
+  rustUploadPort = process.env.AIRDROP_RUST_UPLOAD_PORT, watch = true, stableMs = 1600, logger = console, maintenanceRoot = process.env.AIRDROP_HOME || path.dirname(watchDir) } = {}) {
   if (rustUploadPort && (!/^\d{1,5}$/.test(rustUploadPort) || Number(rustUploadPort) < 1 || Number(rustUploadPort) > 65535)) {
     throw new Error('AIRDROP_RUST_UPLOAD_PORT must be a valid local TCP port');
   }
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const subsFile = path.join(stateDir, 'subscriptions.json');
   const seenFile = path.join(stateDir, 'seen-files.json');
-  const savedSubscriptions = managed ? [] : loadJSON(subsFile, []);
+  const savedSubscriptions = loadJSON(subsFile, []);
   let subscriptions = Array.isArray(savedSubscriptions) ? savedSubscriptions.filter(validSubscription) : [];
   let queue = Promise.resolve();
   function subscribe(sub) {
@@ -176,8 +176,8 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     return files;
   }
   // Baseline each startup: existing files do not generate a notification storm.
-  const seen = Object.assign(Object.create(null), managed ? {} : snapshot());
-  if (!managed) saveJSON(seenFile, seen);
+  const seen = Object.assign(Object.create(null), snapshot());
+  saveJSON(seenFile, seen);
   function applySnapshot(current, now) {
     let changed = false;
     for (const name of Object.keys(seen)) {
@@ -198,9 +198,9 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
     if (changed) saveJSON(seenFile, seen);
   }
   function scan(now = Date.now()) {
-    if (!closed && !managed) applySnapshot(snapshot(), now);
+    if (!closed) applySnapshot(snapshot(), now);
   }
-  const timer = watch && !managed ? setInterval(() => {
+  const timer = watch ? setInterval(() => {
     try { scan(); } catch (error) { logger.error('File scan failed:', error.message); }
   }, 800) : null;
   const app = express();
@@ -240,80 +240,78 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
         method: 'POST', payload: Buffer.from(JSON.stringify(command))
       }))
   }));
-  if (!managed) {
-    app.get('/version', (req, res) => res.json({ version: require('./package.json').version }));
-    app.get('/vapid-public-key', (req, res) => res.send(process.env.VAPID_PUBLIC_KEY || ''));
-    app.get('/health', async (req, res) => {
-      try {
-        await rootDirectory(watchDir);
-        await fs.promises.access(watchDir, fs.constants.R_OK | fs.constants.W_OK);
-        res.json({ push: true, share: true });
-      } catch { res.status(503).json({ push: true, share: false }); }
-    });
-    app.post('/subscribe', express.json({ limit: '16kb' }), async (req, res, next) => {
-      if (!validSubscription(req.body)) {
-        return res.status(400).json({ error: 'Invalid push subscription' });
+  app.get('/version', (req, res) => res.json({ version: require('./package.json').version }));
+  app.get('/vapid-public-key', (req, res) => res.send(process.env.VAPID_PUBLIC_KEY || ''));
+  app.get('/health', async (req, res) => {
+    try {
+      await rootDirectory(watchDir);
+      await fs.promises.access(watchDir, fs.constants.R_OK | fs.constants.W_OK);
+      res.json({ push: true, share: true });
+    } catch { res.status(503).json({ push: true, share: false }); }
+  });
+  app.post('/subscribe', express.json({ limit: '16kb' }), async (req, res, next) => {
+    if (!validSubscription(req.body)) {
+      return res.status(400).json({ error: 'Invalid push subscription' });
+    }
+    try {
+      await subscribe(req.body);
+      res.status(201).json({ ok: true });
+    } catch (error) {
+      if (error.status === 400) return res.status(400).json({ error: 'Invalid push subscription' });
+      next(error);
+    }
+  });
+  app.put('/files/:name', async (req, res, next) => {
+    try {
+      const name = req.params.name;
+      if (!validName(name)) return res.status(400).json({ error: 'Invalid file name' });
+      if (rustUploadPort) return await forwardRustUpload(req, res, watchDir, name, Number(rustUploadPort));
+      res.status(201).json(await publishStream(watchDir, name, req));
+    }
+    catch (error) { next(error); }
+  });
+  app.post('/archive', express.json({ limit: '64kb' }), express.urlencoded({ extended: false, limit: '64kb' }), async (req, res, next) => {
+    const handles = [];
+    let archive;
+    const streams = [];
+    try {
+      const names = req.is('application/x-www-form-urlencoded') ? JSON.parse(req.body?.files || 'null') : req.body?.files;
+      if (!Array.isArray(names) || !names.length || names.length > 1000 || !names.every(validName) || new Set(names).size !== names.length) {
+        throw Object.assign(new Error('Select 1–1000 unique, shareable files'), { status: 400 });
       }
-      try {
-        await subscribe(req.body);
-        res.status(201).json({ ok: true });
-      } catch (error) {
-        if (error.status === 400) return res.status(400).json({ error: 'Invalid push subscription' });
-        next(error);
-      }
-    });
-    app.put('/files/:name', async (req, res, next) => {
-      try {
-        const name = req.params.name;
-        if (!validName(name)) return res.status(400).json({ error: 'Invalid file name' });
-        if (rustUploadPort) return await forwardRustUpload(req, res, watchDir, name, Number(rustUploadPort));
-        res.status(201).json(await publishStream(watchDir, name, req));
-      }
-      catch (error) { next(error); }
-    });
-    app.post('/archive', express.json({ limit: '64kb' }), express.urlencoded({ extended: false, limit: '64kb' }), async (req, res, next) => {
-      const handles = [];
-      let archive;
-      const streams = [];
-      try {
-        const names = req.is('application/x-www-form-urlencoded') ? JSON.parse(req.body?.files || 'null') : req.body?.files;
-        if (!Array.isArray(names) || !names.length || names.length > 1000 || !names.every(validName) || new Set(names).size !== names.length) {
-          throw Object.assign(new Error('Select 1–1000 unique, shareable files'), { status: 400 });
-        }
-        if (rustUploadPort) return await forwardRustDownload(req, res, watchDir, Number(rustUploadPort), {
-          paths: names, archiveName: archiveName(), validateOnly: req.body.validateOnly === true
-        });
-        for (const name of names) handles.push(await openSharedFile(watchDir, name));
-        if (req.body.validateOnly === true) return res.json({ ok: true });
-        archive = archiver('zip', { store: true });
-        archive.on('error', error => res.destroy(error));
-        archive.on('warning', error => res.destroy(error));
-        res.setHeader('Content-Type', 'application/zip');
-        res.setHeader('Content-Disposition', `attachment; filename="${archiveName()}"`);
-        const completed = new Promise((resolve, reject) => {
-          res.on('finish', resolve);
-          res.on('close', resolve);
-          res.on('error', reject);
-        });
-        res.on('close', () => archive.abort());
-        archive.pipe(res);
-        handles.forEach((handle, i) => {
-          const stream = handle.createReadStream({ autoClose: false });
-          stream.on('error', error => res.destroy(error));
-          streams.push(stream);
-          archive.append(stream, { name: names[i] });
-        });
-        archive.finalize().catch(error => res.destroy(error));
-        await completed;
-      } catch (error) {
-        if (res.headersSent) res.destroy(error); else next(error);
-      } finally {
-        if (archive) archive.abort();
-        streams.forEach(stream => stream.destroy());
-        await Promise.all(handles.map(handle => handle.close().catch(() => {})));
-      }
-    });
-  }
+      if (rustUploadPort) return await forwardRustDownload(req, res, watchDir, Number(rustUploadPort), {
+        paths: names, archiveName: archiveName(), validateOnly: req.body.validateOnly === true
+      });
+      for (const name of names) handles.push(await openSharedFile(watchDir, name));
+      if (req.body.validateOnly === true) return res.json({ ok: true });
+      archive = archiver('zip', { store: true });
+      archive.on('error', error => res.destroy(error));
+      archive.on('warning', error => res.destroy(error));
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${archiveName()}"`);
+      const completed = new Promise((resolve, reject) => {
+        res.on('finish', resolve);
+        res.on('close', resolve);
+        res.on('error', reject);
+      });
+      res.on('close', () => archive.abort());
+      archive.pipe(res);
+      handles.forEach((handle, i) => {
+        const stream = handle.createReadStream({ autoClose: false });
+        stream.on('error', error => res.destroy(error));
+        streams.push(stream);
+        archive.append(stream, { name: names[i] });
+      });
+      archive.finalize().catch(error => res.destroy(error));
+      await completed;
+    } catch (error) {
+      if (res.headersSent) res.destroy(error); else next(error);
+    } finally {
+      if (archive) archive.abort();
+      streams.forEach(stream => stream.destroy());
+      await Promise.all(handles.map(handle => handle.close().catch(() => {})));
+    }
+  });
   app.use((error, req, res, next) => {
     if (res.headersSent || res.destroyed) return;
     const status = error.status || (error instanceof SyntaxError ? 400 : error.code === 'ENOSPC' ? 507 : 500);
@@ -323,13 +321,8 @@ function createServer({ watchDir = process.env.WATCH_DIR || getPaths().files,
   return { app, scan, notifyAll, subscribe, close: () => { closed = true; clearInterval(timer); },
     getSubscriptions: () => [...subscriptions], idle: () => queue };
 }
-function startRustHttp(binary, directory, stateDir, maintenanceRoot, uiDir, apiPort) {
-  const child = spawn(binary, [directory, '0', '--managed', stateDir], {
-    stdio: ['pipe', 'pipe', 'inherit'], detached: true,
-    env: { ...process.env, AIRDROP_MAINTENANCE_ROOT: maintenanceRoot, AIRDROP_UI_DIR: uiDir,
-      AIRDROP_GATEWAY_PORT: process.env.PORT || '6001', AIRDROP_GATEWAY_API_PORT: String(apiPort),
-      AIRDROP_FILE_PORT: process.env.AIRDROP_FILE_PORT || '5000' }
-  });
+function startRustHttp(binary) {
+  const child = spawn(binary, ['--server', '--parent-pipe'], { stdio: ['pipe', 'pipe', 'inherit'], detached: true });
   child.stdin.on('error', () => {});
   return new Promise((resolve, reject) => {
     let output = '', ready = false;
@@ -344,14 +337,14 @@ function startRustHttp(binary, directory, stateDir, maintenanceRoot, uiDir, apiP
       if (ready) return;
       output += chunk.toString('utf8');
       if (output.length > 256) return fail(Error('Invalid Rust file service startup response'));
-      if (output.split('\n').length < 3) return;
-      const match = /^Listening on http:\/\/127\.0\.0\.1:(\d{1,5})\r?\nGateway on http:\/\/127\.0\.0\.1:(\d{1,5})\r?\n$/.exec(output);
-      if (!match || match.slice(1).some(port => !Number(port) || Number(port) > 65535)) {
+      if (!output.includes('\n')) return;
+      const match = /^Airdrop API listening on localhost:(\d{1,5})\r?\n$/.exec(output);
+      if (!match || !Number(match[1]) || Number(match[1]) > 65535) {
         return fail(Error('Invalid Rust file service startup response'));
       }
       ready = true;
       clearTimeout(deadline);
-      resolve({ child, port: match[1], gatewayPort: match[2] });
+      resolve({ child, port: match[1] });
     });
   });
 }
@@ -365,62 +358,40 @@ async function main() {
   if (binary && process.env.AIRDROP_RUST_UPLOAD_PORT) {
     throw Error('Choose either the managed Rust binary or an external Rust port.');
   }
-  const watchDir = process.env.WATCH_DIR || getPaths().files;
-  const stateDir = process.env.AIRDROP_STATE_DIR || getPaths().pushState;
-  const maintenanceRoot = process.env.AIRDROP_HOME || path.dirname(watchDir);
-  const uiDir = process.env.AIRDROP_UI_DIR || getPaths().ui;
-  let rust, service, server;
-  try {
-    let apiGateway;
-    if (binary) {
-      await fs.promises.mkdir(watchDir, { recursive: true });
-      await fs.promises.mkdir(stateDir, { recursive: true, mode: 0o700 });
-      apiGateway = express();
-      apiGateway.disable('x-powered-by');
-      server = await new Promise((resolve, reject) => {
-        const listener = apiGateway.listen(0, '127.0.0.1', () => resolve(listener));
-        listener.once('error', reject);
-      });
-      rust = await startRustHttp(binary, watchDir, stateDir, maintenanceRoot, uiDir, server.address().port);
-    }
-    service = createServer({ watchDir, stateDir, rustUploadPort: rust?.port, managed: !!rust, maintenanceRoot });
-    if (rust) {
-      apiGateway.use('/push', service.app);
-      console.log(`Airdrop API listening on localhost:${rust.gatewayPort}`);
-    } else {
-      const { createGateway } = require('./lib/gateway');
-      const gateway = createGateway({ api: service.app, uiDir });
-      server = gateway.listen(process.env.PORT || 6001, '127.0.0.1', () => console.log(`Airdrop API listening on localhost:${server.address().port}`));
-    }
+  if (binary) {
+    const { child, port } = await startRustHttp(binary);
     let stopping = false;
-    function shutdown() {
-      if (stopping) return;
-      stopping = true;
-      service.close();
-      if (rust) rust.child.stdin.end();
-      else server.close();
-    }
-    server.once('error', error => {
-      console.error(error.message);
-      process.exitCode = 1;
-      shutdown();
-    });
-    rust?.child.once('exit', () => {
-      if (!stopping) {
-        console.error('Rust file service stopped unexpectedly');
-        process.exitCode = 1;
-        shutdown();
-      }
-      server.close();
-    });
+    const shutdown = () => { stopping = true; child.stdin.end(); };
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);
-  } catch (error) {
-    server?.close();
-    service?.close();
-    rust?.child.stdin.end();
-    throw error;
+    child.once('exit', code => {
+      if (!stopping || code !== 0) {
+        console.error('Rust file service stopped unexpectedly');
+        process.exitCode = code || 1;
+      }
+    });
+    console.log(`Airdrop API listening on localhost:${port}`);
+    return;
   }
+  const service = createServer();
+  const { createGateway } = require('./lib/gateway');
+  const uiDir = process.env.AIRDROP_UI_DIR || getPaths().ui;
+  const gateway = createGateway({ api: service.app, uiDir });
+  const server = gateway.listen(process.env.PORT || 6001, '127.0.0.1', () => console.log(`Airdrop API listening on localhost:${server.address().port}`));
+  let stopping = false;
+  function shutdown() {
+    if (stopping) return;
+    stopping = true;
+    service.close();
+    server.close();
+  }
+  server.once('error', error => {
+    console.error(error.message);
+    process.exitCode = 1;
+    shutdown();
+  });
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });

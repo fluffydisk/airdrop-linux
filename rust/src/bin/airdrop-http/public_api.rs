@@ -11,9 +11,9 @@ use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 
 use super::{DownloadRequest, Server, problem};
-use airdrop_workspace::{gateway::Gateway, validate_name};
+use airdrop_workspace::validate_name;
 
-pub async fn serve(state: Arc<Server>, proxy: &Gateway, request: Request) -> Response {
+pub async fn serve(state: Arc<Server>, request: Request) -> Response {
     if !super::origin_allowed(request.headers()) {
         return problem(StatusCode::FORBIDDEN, "Origin not allowed");
     }
@@ -57,12 +57,11 @@ pub async fn serve(state: Arc<Server>, proxy: &Gateway, request: Request) -> Res
             super::upload_file(state, name, String::new(), false, request.into_body()).await
         }
         (&Method::POST, "archive", "") => archive(state, request).await,
-        _ => proxy.forward(request, true).await.unwrap_or_else(|_| {
-            problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Local workspace API is temporarily unavailable",
-            )
-        }),
+        (_, "explorer", _) => {
+            let route = file.to_owned();
+            super::public_explorer::serve(state, &route, request).await
+        }
+        _ => problem(StatusCode::NOT_FOUND, "API route not found"),
     }
 }
 
@@ -152,7 +151,7 @@ async fn archive(state: Arc<Server>, request: Request) -> Response {
     .await
 }
 
-fn media_type(request: &Request) -> Option<&'static str> {
+pub(super) fn media_type(request: &Request) -> Option<&'static str> {
     let value = request.headers().get(header::CONTENT_TYPE)?.to_str().ok()?;
     let mime = value.split(';').next()?.trim();
     ["application/json", "application/x-www-form-urlencoded"]
@@ -160,11 +159,11 @@ fn media_type(request: &Request) -> Option<&'static str> {
         .find(|expected| mime.eq_ignore_ascii_case(expected))
 }
 
-fn json_body<T: serde::de::DeserializeOwned>(content: &[u8]) -> serde_json::Result<T> {
+pub(super) fn json_body<T: serde::de::DeserializeOwned>(content: &[u8]) -> serde_json::Result<T> {
     serde_json::from_slice(content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content))
 }
 
-async fn read_body(request: Request, limit: usize) -> Result<Bytes, Response> {
+pub(super) async fn read_body(request: Request, limit: usize) -> Result<Bytes, Response> {
     let encode = match request.headers().get(header::CONTENT_ENCODING) {
         None => "identity",
         Some(value) => value.to_str().unwrap_or_default(),

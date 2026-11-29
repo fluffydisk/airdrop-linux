@@ -138,38 +138,39 @@ test('sending an existing file back to its own folder does not create a duplicat
  const results=await require('../lib/transfer').sendFiles(root,[path.join(root,'same.txt')]);assert.equal(results[0].unchanged,true);assert.deepEqual(await fs.readdir(root),['same.txt']);
 });
 
-test('Rust-backed explorer uses the gateway for folders, uploads, downloads, moves, copies, trash and clipboard', {
+test('standalone Rust server exposes folders, uploads, downloads, moves, copies, trash and clipboard', {
   skip: !process.env.AIRDROP_TEST_RUST_HTTP,
   timeout: 10000
 }, async t => {
   const { spawn } = require('node:child_process');
   const { once } = require('node:events');
-  const { createGateway } = require('../lib/gateway');
+  const { generateVAPIDKeys } = require('web-push');
   const { root, temp } = await fixture(t);
-  const child = spawn(process.env.AIRDROP_TEST_RUST_HTTP, [root, '0'], {
-    stdio: ['ignore', 'pipe', 'inherit']
+  const { publicKey, privateKey } = generateVAPIDKeys();
+  const config = path.join(temp, 'server.env');
+  const env = { ...process.env, AIRDROP_ENV_FILE: config };
+  const settings = { AIRDROP_HOME: temp, WATCH_DIR: root, AIRDROP_STATE_DIR: path.join(temp, 'state/push'),
+    AIRDROP_UI_DIR: path.resolve(__dirname, '../ui'), PORT: '0', VAPID_PUBLIC_KEY: publicKey, VAPID_PRIVATE_KEY: privateKey };
+  await fs.writeFile(config, Object.entries(settings).map(([key, value]) => `${key}="${value}"`).join('\n'));
+  for (const key of Object.keys(settings)) delete env[key];
+  const child = spawn(process.env.AIRDROP_TEST_RUST_HTTP, ['--server'], {
+    env, stdio: ['ignore', 'pipe', 'inherit']
   });
   t.after(async () => {
     if (child.exitCode === null && child.signalCode === null) {
       const exit = once(child, 'exit');
       child.kill();
-      await exit;
+      const [code, signal] = await exit;
+      assert.deepEqual([code, signal], [0, null]);
     }
   });
   const ready = await Promise.race([
     once(child.stdout, 'data').then(([data]) => data.toString().trim()),
     once(child, 'exit').then(([code]) => { throw Error('Rust HTTP service exited: ' + code); })
   ]);
-  const port = new URL(ready.replace('Listening on ', '')).port;
-  const service = createServer({ watchDir: root, stateDir: path.join(temp, 'state'), rustUploadPort: port, watch: false });
-  const gateway = createGateway({ api: service.app, uiDir: temp }).listen(0, '127.0.0.1');
-  await once(gateway, 'listening');
-  t.after(async () => {
-    service.close();
-    gateway.closeAllConnections();
-    await new Promise(resolve => gateway.close(resolve));
-  });
-  const base = 'http://127.0.0.1:' + gateway.address().port + '/push/explorer';
+  const port = /^Airdrop API listening on localhost:(\d+)$/.exec(ready)?.[1];
+  assert.ok(port, ready);
+  const base = 'http://127.0.0.1:' + port + '/push/explorer';
   const mkdir = (directory, name) => fetch(base + '/directories', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ directory, name })
@@ -187,6 +188,7 @@ test('Rust-backed explorer uses the gateway for folders, uploads, downloads, mov
   await fs.writeFile(path.join(root, 'Belgeler', 'A.txt'), 'abc');
   await fs.writeFile(path.join(root, 'Belgeler', '.hidden'), 'hidden');
   await fs.symlink(temp, path.join(root, 'Belgeler', 'outside'));
+  for (const name of ['z.txt', 'ä.txt', 'B.txt']) await fs.writeFile(path.join(root, 'Belgeler', name), name);
   const files = await (await list('Belgeler')).json();
   const reference = await explorer.list(root, 'Belgeler');
   assert.deepEqual(files.entries.map(({ modified, ...entry }) => {
@@ -198,6 +200,8 @@ test('Rust-backed explorer uses the gateway for folders, uploads, downloads, mov
   assert.equal((await mkdir('Belgeler/outside', 'blocked')).status, 400);
   assert.equal((await mkdir('Belgeler', '..')).status, 400);
   assert.equal((await list('Belgeler/İç')).status, 200);
+  const ambiguous = new URLSearchParams({ 'directory[]': 'Belgeler', name: 'ambiguous.txt' });
+  assert.equal((await fetch(base + '/file?' + ambiguous, { method: 'PUT', body: 'blocked' })).status, 400);
   const response = await fetch(base + '/file?' + new URLSearchParams({ directory: 'Belgeler/İç', name: 'not.txt' }), {
     method: 'PUT', body: 'merhaba'
   });
@@ -328,7 +332,7 @@ test('Rust-backed explorer uses the gateway for folders, uploads, downloads, mov
   assert.equal(await fs.readFile(path.join(temp, 'external.txt'), 'utf8'), 'keep');
   assert.deepEqual((await trashList()).entries, []);
   assert.equal((await trashRequest('/delete', { ids: ['../Belgeler'] })).status, 400);
-  const clipboard = 'http://127.0.0.1:' + gateway.address().port + '/.clipboard.txt';
+  const clipboard = 'http://127.0.0.1:' + port + '/.clipboard.txt';
   const { readSharedClipboard, writeSharedClipboard } = require('../desktop/clipboard');
   const put = (body, headers) => fetch(clipboard, { method: 'PUT', body, headers });
   assert.equal((await fetch(clipboard)).status, 404);
@@ -352,7 +356,7 @@ test('Rust-backed explorer uses the gateway for folders, uploads, downloads, mov
   assert.equal((await put('new clipboard')).status, 201);
   assert.equal(await fs.readFile(path.join(temp, 'external.txt'), 'utf8'), 'keep');
   assert.equal(await readSharedClipboard(root), 'new clipboard');
-  const archiveEndpoint = 'http://127.0.0.1:' + gateway.address().port + '/push/archive';
+  const archiveEndpoint = 'http://127.0.0.1:' + port + '/push/archive';
   const zipRequest = options => fetch(archiveEndpoint, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(options)
   });

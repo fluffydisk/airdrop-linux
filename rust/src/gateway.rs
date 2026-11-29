@@ -12,12 +12,11 @@ use hyper_util::rt::TokioExecutor;
 
 pub struct Gateway {
     client: Client<HttpConnector, Body>,
-    api: Authority,
     files: Authority,
 }
 
 impl Gateway {
-    pub fn new(api_port: u16, file_port: u16) -> Self {
+    pub fn new(file_port: u16) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(3)));
         let authority = |port| {
@@ -27,16 +26,14 @@ impl Gateway {
         };
         Self {
             client: Client::builder(TokioExecutor::new()).build(connector),
-            api: authority(api_port),
             files: authority(file_port),
         }
     }
 
-    pub async fn forward(&self, mut request: Request, is_api: bool) -> Result<Response, Error> {
-        let destination = if is_api { &self.api } else { &self.files };
+    pub async fn forward(&self, mut request: Request) -> Result<Response, Error> {
         let uri = Uri::builder()
             .scheme("http")
-            .authority(destination.clone())
+            .authority(self.files.clone())
             .path_and_query(
                 request
                     .uri()
@@ -48,11 +45,7 @@ impl Gateway {
             .expect("fixed HTTP authority and parsed path");
         *request.uri_mut() = uri;
         strip_hop_by_hop(request.headers_mut());
-        // The public Host is part of the API's browser origin check. dufs
-        // receives its own local authority, as in the source gateway.
-        if !is_api {
-            request.headers_mut().remove(header::HOST);
-        }
+        request.headers_mut().remove(header::HOST);
         let mut response = self.client.request(request).await?;
         strip_hop_by_hop(response.headers_mut());
         Ok(response.map(Body::new))

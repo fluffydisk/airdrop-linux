@@ -25,6 +25,10 @@ use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
 
 #[path = "airdrop-http/public_api.rs"]
 mod public_api;
+#[path = "airdrop-http/public_explorer.rs"]
+mod public_explorer;
+#[path = "airdrop-http/source_config.rs"]
+mod source_config;
 
 struct Server {
     workspace: Arc<Workspace>,
@@ -45,29 +49,98 @@ struct Server {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "Usage: airdrop-http DIRECTORY [PORT] [--managed [PUSH_STATE_DIR]]";
-    let directory = args.next().ok_or(usage)?;
-    if directory == "--help" && args.len() == 0 {
+    let usage = "Usage: airdrop-http --server [--parent-pipe] | DIRECTORY [PORT] [--managed [PUSH_STATE_DIR]]";
+    let first = args.next().ok_or(usage)?;
+    if first == "--help" && args.len() == 0 {
         println!("{usage}");
         return Ok(());
     }
-    let port = match args.next() {
-        Some(value) => value.to_str().ok_or(usage)?.parse()?,
-        None => 6002,
-    };
-    let managed = match args.next() {
-        Some(flag) if flag == "--managed" => true,
-        None => false,
-        _ => return Err(usage.into()),
-    };
-    let push_state_dir = if managed {
-        args.next().map(PathBuf::from)
+    let source = first == "--server";
+    let parent_pipe = if source {
+        match args.next() {
+            Some(flag) if flag == "--parent-pipe" => true,
+            None => false,
+            _ => return Err(usage.into()),
+        }
     } else {
-        None
+        false
     };
-    if args.len() != 0 {
-        return Err(usage.into());
-    }
+    let settings = if source {
+        source_config::Settings::load()?
+    } else {
+        source_config::Settings::default()
+    };
+    let (directory, port, managed, push_state_dir, maintenance_root, ui_root) = if source {
+        if args.len() != 0 {
+            return Err(usage.into());
+        }
+        let root = settings.root()?;
+        let directory = settings
+            .path("WATCH_DIR")
+            .unwrap_or_else(|| root.join("files"));
+        let push_state = settings
+            .path("AIRDROP_STATE_DIR")
+            .unwrap_or_else(|| root.join("state/push"));
+        let ui_root = settings.path("AIRDROP_UI_DIR").unwrap_or_else(|| {
+            settings
+                .path("AIRDROP_CODE_DIR")
+                .unwrap_or_else(|| root.join("app"))
+                .join("ui")
+        });
+        std::fs::create_dir_all(&directory)?;
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&push_state)?;
+        let port = settings.text("PORT").as_deref().unwrap_or("6001").parse()?;
+        let maintenance_root = settings
+            .path("AIRDROP_MAINTENANCE_ROOT")
+            .unwrap_or_else(|| {
+                if settings.path("AIRDROP_HOME").is_some() {
+                    root
+                } else {
+                    directory
+                        .parent()
+                        .unwrap_or(std::path::Path::new("."))
+                        .to_path_buf()
+                }
+            });
+        (
+            directory,
+            port,
+            false,
+            Some(push_state),
+            Some(maintenance_root),
+            Some(ui_root),
+        )
+    } else {
+        let port = match args.next() {
+            Some(value) => value.to_str().ok_or(usage)?.parse()?,
+            None => 6002,
+        };
+        let managed = match args.next() {
+            Some(flag) if flag == "--managed" => true,
+            None => false,
+            _ => return Err(usage.into()),
+        };
+        let push_state_dir = if managed {
+            args.next().map(PathBuf::from)
+        } else {
+            None
+        };
+        if args.len() != 0 {
+            return Err(usage.into());
+        }
+        (
+            PathBuf::from(first),
+            port,
+            managed,
+            push_state_dir,
+            settings.path("AIRDROP_MAINTENANCE_ROOT"),
+            settings.path("AIRDROP_UI_DIR"),
+        )
+    };
     let subscriptions = push_state_dir
         .as_deref()
         .map(subscriptions::Store::open)
@@ -75,31 +148,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|store| Arc::new(std::sync::Mutex::new(store)));
     let push = if subscriptions.is_some() {
         match (
-            std::env::var("VAPID_PUBLIC_KEY")
-                .ok()
-                .filter(|value| !value.is_empty()),
-            std::env::var("VAPID_PRIVATE_KEY")
-                .ok()
-                .filter(|value| !value.is_empty()),
+            settings.text("VAPID_PUBLIC_KEY"),
+            settings.text("VAPID_PRIVATE_KEY"),
         ) {
             (Some(public), Some(private)) => {
                 let sender = push::Sender::new(
                     &public,
                     &private,
-                    std::env::var("VAPID_CONTACT_EMAIL")
-                        .ok()
-                        .filter(|value| !value.is_empty())
+                    settings
+                        .text("VAPID_CONTACT_EMAIL")
                         .unwrap_or_else(|| "mailto:example@example.com".into()),
                 )?;
                 Some((public, sender))
             }
-            (None, None) => None,
+            (None, None) if !source => None,
             _ => return Err("Both VAPID keys are required".into()),
         }
     } else {
         None
     };
-    let directory = PathBuf::from(directory);
     let workspace = Arc::new(Workspace::open(&directory)?);
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
     let authority = listener.local_addr()?.to_string();
@@ -120,59 +187,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         directory_identity: workspace.directory_identity()?,
         workspace,
         workspace_path: directory,
-        ui_root: std::env::var_os("AIRDROP_UI_DIR")
-            .filter(|root| !root.is_empty())
-            .map(PathBuf::from),
+        ui_root,
         origin: format!("http://{authority}"),
         authority,
         file_operations: Arc::new(Semaphore::new(8)),
         download_tickets: Mutex::new(HashMap::new()),
-        maintenance_root: std::env::var_os("AIRDROP_MAINTENANCE_ROOT")
-            .filter(|root| !root.is_empty())
-            .map(PathBuf::from),
+        maintenance_root,
         trash_lock: std::sync::Mutex::new(()),
         subscriptions,
         vapid_public_key,
         notification_task: watcher.as_ref().map(tokio::task::JoinHandle::abort_handle),
     });
-    let public_gateway = if let Some(port) = std::env::var_os("AIRDROP_GATEWAY_PORT") {
-        if !managed {
-            return Err("The public gateway requires managed mode".into());
-        }
-        let port = port.to_str().ok_or("Invalid gateway port")?.parse()?;
-        let api_port = std::env::var("AIRDROP_GATEWAY_API_PORT")?.parse()?;
-        let file_port = std::env::var("AIRDROP_FILE_PORT")
-            .unwrap_or_else(|_| "5000".into())
-            .parse()?;
-        if api_port == 0 || file_port == 0 {
-            return Err("The gateway upstream ports must be nonzero".into());
-        }
-        let edge = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await?;
-        if file_port == edge.local_addr()?.port() || file_port == listener.local_addr()?.port() {
-            return Err("The file server port must differ from the Rust listener ports".into());
-        }
-        Some((edge, Arc::new(gateway::Gateway::new(api_port, file_port))))
-    } else {
-        None
-    };
+    if source {
+        let proxy = file_server_proxy(&settings, listener.local_addr()?.port())?;
+        let shutdown = if parent_pipe {
+            Some(parent_shutdown()?)
+        } else {
+            None
+        };
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        println!(
+            "Airdrop API listening on localhost:{}",
+            listener.local_addr()?.port()
+        );
+        axum::serve(listener, gateway_router(state, proxy))
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                    _ = wait_for_parent(shutdown) => {}
+                }
+                stop_watcher(watcher).await;
+            })
+            .await?;
+        return Ok(());
+    }
     let shutdown = if managed {
-        let (closed, shutdown) = tokio::sync::watch::channel(());
-        // The parent owns this pipe. EOF also arrives if it crashes or is killed.
-        std::thread::Builder::new()
-            .name("parent-lifetime".into())
-            .spawn(move || {
-                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-                drop(closed);
-            })?;
-        Some(shutdown)
+        Some(parent_shutdown()?)
     } else {
         None
     };
     println!("Listening on {}", state.origin);
-    if let Some((edge, _)) = &public_gateway {
-        println!("Gateway on http://{}", edge.local_addr()?);
-    }
-    let private_shutdown = shutdown.clone();
     let private_server = axum::serve(
         listener,
         Router::new()
@@ -197,30 +253,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .route("/internal/folders", get(folders).post(folders))
             .route("/internal/folders/{directory}", get(folders).post(folders))
-            .with_state(Arc::clone(&state)),
+            .with_state(state),
     )
     .with_graceful_shutdown(async move {
-        wait_for_parent(private_shutdown).await;
-        if let Some(watcher) = watcher {
-            watcher.abort();
-            let _ = watcher.await;
-        }
+        wait_for_parent(shutdown).await;
+        stop_watcher(watcher).await;
     });
-    if let Some((edge, proxy)) = public_gateway {
-        let public_server = axum::serve(
-            edge,
-            Router::new()
-                .fallback(public_request)
-                .with_state((state, proxy)),
-        )
-        .with_graceful_shutdown(wait_for_parent(shutdown));
-        tokio::try_join!(async { private_server.await }, async {
-            public_server.await
-        })?;
-    } else {
-        private_server.await?;
-    }
+    private_server.await?;
     Ok(())
+}
+
+fn file_server_proxy(
+    settings: &source_config::Settings,
+    public_port: u16,
+) -> Result<gateway::Gateway, Box<dyn std::error::Error>> {
+    let port = settings
+        .text("AIRDROP_FILE_PORT")
+        .as_deref()
+        .unwrap_or("5000")
+        .parse()?;
+    if port == 0 || port == public_port {
+        return Err(
+            "The file server port must be nonzero and differ from the Rust listener ports".into(),
+        );
+    }
+    Ok(gateway::Gateway::new(port))
+}
+
+fn gateway_router(state: Arc<Server>, proxy: gateway::Gateway) -> Router {
+    Router::new()
+        .fallback(public_request)
+        .with_state((state, Arc::new(proxy)))
+}
+
+async fn stop_watcher(watcher: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(watcher) = watcher {
+        watcher.abort();
+        let _ = watcher.await;
+    }
+}
+
+fn parent_shutdown() -> io::Result<tokio::sync::watch::Receiver<()>> {
+    let (closed, shutdown) = tokio::sync::watch::channel(());
+    std::thread::Builder::new()
+        .name("parent-lifetime".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            drop(closed);
+        })?;
+    Ok(shutdown)
 }
 
 async fn wait_for_parent(shutdown: Option<tokio::sync::watch::Receiver<()>>) {
@@ -245,7 +326,7 @@ async fn public_request(
         return ui_assets::serve(root, request).await;
     }
     if route.eq_ignore_ascii_case("push") {
-        return public_api::serve(state, &proxy, request).await;
+        return public_api::serve(state, request).await;
     }
     if path == "/.clipboard.txt"
         && matches!(
@@ -279,7 +360,7 @@ async fn public_request(
             frame
         }));
     }
-    match proxy.forward(request, false).await {
+    match proxy.forward(request).await {
         Ok(response) if lease.is_none() => response,
         Ok(response) => response.map(|body| {
             Body::new(body.map_frame(move |frame| {
@@ -527,6 +608,7 @@ async fn upload_file(
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 struct DownloadRequest {
     paths: Option<Vec<String>>,
     #[serde(default)]
@@ -750,6 +832,7 @@ fn valid_archive_name(name: &str) -> bool {
 
 #[derive(serde::Deserialize)]
 struct MoveRequest {
+    #[serde(default)]
     directory: String,
     paths: Vec<String>,
 }
@@ -766,6 +849,10 @@ async fn move_files(
     let Ok(Json(request)) = request else {
         return problem(StatusCode::BAD_REQUEST, "Invalid move selection");
     };
+    move_selection(state, request).await
+}
+
+async fn move_selection(state: Arc<Server>, request: MoveRequest) -> Response {
     let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -800,6 +887,7 @@ async fn move_files(
 
 #[derive(serde::Deserialize)]
 struct CopyRequest {
+    #[serde(default)]
     directory: String,
     paths: Vec<String>,
     name: String,
@@ -817,6 +905,10 @@ async fn copy_files(
     let Ok(Json(request)) = request else {
         return problem(StatusCode::BAD_REQUEST, "Invalid copy selection");
     };
+    copy_selection(state, request).await
+}
+
+async fn copy_selection(state: Arc<Server>, request: CopyRequest) -> Response {
     let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -874,6 +966,10 @@ async fn trash_operation(
     let Ok(Json(request)) = request else {
         return problem(StatusCode::BAD_REQUEST, "Invalid trash request");
     };
+    change_trash(state, request).await
+}
+
+async fn change_trash(state: Arc<Server>, request: TrashRequest) -> Response {
     let Ok(permit) = Arc::clone(&state.file_operations).try_acquire_owned() else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1116,6 +1212,15 @@ async fn folders(
     } else {
         None
     };
+    list_or_create_folder(state, relative, name, false).await
+}
+
+async fn list_or_create_folder(
+    state: Arc<Server>,
+    relative: String,
+    name: Option<String>,
+    sort: bool,
+) -> Response {
     match run_file_operation(state, name.is_some(), move |state| {
         let child;
         let directory = if relative.is_empty() {
@@ -1131,10 +1236,11 @@ async fn folders(
                 json!({ "path": shared_path(&relative, &name), "name": name }),
             ))
         } else {
-            Ok((
-                StatusCode::OK,
-                json!({ "entries": directory.list(&relative)? }),
-            ))
+            let mut entries = directory.list(&relative)?;
+            if sort {
+                public_explorer::sort_entries(&mut entries);
+            }
+            Ok((StatusCode::OK, json!({ "entries": entries })))
         }
     })
     .await
