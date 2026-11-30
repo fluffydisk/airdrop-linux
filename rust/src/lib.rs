@@ -2,6 +2,7 @@
 pub mod archive;
 pub mod clipboard;
 pub mod config;
+pub mod demo;
 pub mod gateway;
 mod guest_share;
 pub mod initialization;

@@ -1,5 +1,7 @@
 # Airdrop Linux
 
+**Rust desktop** is a Linux file and clipboard workspace with bundled, app-managed Tailscale. See [installation and first-run setup](docs/rust-desktop-tr.md).
+
 **Rust demo** is a standalone browser workspace for uploading and downloading files and sharing text. See [how to run the demo](docs/rust-demo.md).
 
 **Version 1.9.0:** recipient-first transfers and download-only Share link / QR invitations, with on-link IPv4/IPv6 discovery and saved endpoint reconnection. [Implementation and validation status](docs/cross-platform-implementation.md).
