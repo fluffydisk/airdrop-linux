@@ -1,28 +1,27 @@
 'use strict';
 const byId = id => document.getElementById(id);
-const views = ['transfer', 'files', 'clipboard', 'settings'];
+const views = { transfer: 'Send files', files: 'Files', clipboard: 'Clipboard', settings: 'Settings' };
 let snapshot = {};
 let savedClipboard = '';
 let fileSignature = '';
 let refreshing = false;
-let grid = true;
+const sizeFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 
 function navigate() {
   const requested = location.hash.slice(1);
-  const view = views.includes(requested) ? requested : 'transfer';
-  for (const name of views) byId('view-' + name).hidden = name !== view;
+  const view = Object.hasOwn(views, requested) ? requested : 'transfer';
+  for (const name of Object.keys(views)) byId('view-' + name).hidden = name !== view;
   for (const button of document.querySelectorAll('nav [data-view]')) {
     const selected = button.dataset.view === view;
-    button.classList.toggle('selected', selected);
     if (selected) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
-  byId('viewLabel').textContent = view[0].toUpperCase() + view.slice(1);
+  document.title = 'Airdrop · ' + views[view];
 }
 
 function notice(text, kind = '') {
   const banner = byId('workspaceNotice');
-  banner.textContent = text;
+  byId('noticeText').textContent = text;
   banner.dataset.kind = kind;
   banner.hidden = !text;
 }
@@ -40,12 +39,13 @@ function updateFiles(files) {
   const signature = JSON.stringify(files);
   if (signature === fileSignature) return;
   fileSignature = signature;
+  byId('fileCount').textContent = files.length === 1 ? '1 file' : files.length + ' files';
   const items = byId('files');
   items.replaceChildren(...files.map(file => {
     const item = document.createElement('div');
-    item.className = 'explorer-item';
-    item.innerHTML = '<span class="explorer-symbol"><svg aria-hidden="true"><use href="#i-file"/></svg></span><div class="explorer-details"><span class="explorer-name"></span><small></small></div><button>Save a copy</button>';
-    const name = item.querySelector('.explorer-name');
+    item.className = 'file-row';
+    item.innerHTML = '<span class="file-icon"><svg aria-hidden="true"><use href="#i-file"/></svg></span><div class="file-details"><span class="file-name"></span><small></small></div><button class="button quiet">Save a copy</button>';
+    const name = item.querySelector('.file-name');
     name.textContent = name.title = file.name;
     item.draggable = true;
     item.ondragstart = event => {
@@ -53,13 +53,15 @@ function updateFiles(files) {
       event.preventDefault();
       window.classic.dragFile(file.name);
     };
-    item.querySelector('small').textContent = file.size + ' bytes';
+    const [size, unit] = file.size >= 1024 ** 2 ? [file.size / 1024 ** 2, 'MiB']
+      : file.size >= 1024 ? [file.size / 1024, 'KiB'] : [file.size, 'B'];
+    item.querySelector('small').textContent = sizeFormat.format(size) + ' ' + unit;
     item.querySelector('button').onclick = () => invoke('save-file', { name: file.name }).catch(error => notice(error.message, 'error'));
     return item;
   }));
   if (!files.length) {
     const empty = document.createElement('div');
-    empty.className = 'explorer-empty';
+    empty.className = 'empty-files';
     empty.textContent = 'No files shared yet.';
     items.append(empty);
   }
@@ -72,24 +74,30 @@ async function refresh() {
     const reply = await fetch('state', { cache: 'no-store' });
     if (!reply.ok) throw Error('Workspace state is unavailable.');
     const next = await reply.json();
-    if (!('onboarded' in snapshot) && !next.onboarded) location.hash = 'settings';
     if (next.notice !== snapshot.notice && next.notice) notice(next.notice);
     snapshot = next;
     byId('deviceName').textContent = next.device;
     byId('applicationVersion').textContent = next.version;
-    byId('sharingStatus').textContent = next.share ? 'Connected' : next.connecting ? 'Connecting…' : 'Local workspace';
+    byId('sharingStatus').textContent = next.share ? 'Tailscale connected' : next.connecting ? 'Tailscale connecting…' : 'Local workspace';
     byId('sharingStatus').dataset.status = next.share ? 'ready' : next.connecting ? 'connecting' : 'offline';
     document.documentElement.dataset.theme = next.theme;
+    byId('themeToggle').setAttribute('aria-label', 'Switch to ' + (next.theme === 'dark' ? 'light' : 'dark') + ' theme');
     byId('connectionMessage').textContent = next.message || 'Connect Tailscale to share with your devices.';
-    byId('systemWarning').textContent = next.warning;
-    byId('systemWarning').hidden = !next.warning;
-    byId('connect').hidden = next.connecting;
-    byId('login').hidden = !next.login;
-    byId('copyLink').hidden = !next.share;
+    const connectionHelp = next.share
+      ? 'Open the link on another device connected to your tailnet.'
+      : next.message || 'Connect Tailscale to open this workspace on your other devices.';
+    if (byId('quickConnection').textContent !== connectionHelp) byId('quickConnection').textContent = connectionHelp;
+    for (const id of ['systemWarning', 'quickWarning']) {
+      byId(id).textContent = next.warning;
+      byId(id).hidden = !next.warning;
+    }
+    byId('quickConnect').hidden = byId('connect').hidden = next.connecting;
+    byId('quickLogin').hidden = byId('login').hidden = !next.login;
+    byId('quickCopy').hidden = byId('copyLink').hidden = !next.share;
     byId('copyDirect').hidden = !next.direct || next.direct === next.share;
     byId('dns').hidden = !['needs-https', 'https-unavailable'].includes(next.state);
     byId('disconnect').hidden = !next.connecting;
-    byId('local').hidden = next.onboarded;
+    byId('local').hidden = next.onboarded || next.connecting;
     const clipboard = byId('clipboardText');
     if (clipboard.value === savedClipboard) clipboard.value = savedClipboard = next.clipboard;
     updateFiles(next.files);
@@ -107,7 +115,7 @@ const copy = async (text, confirmation) => {
   try { if (text) { await navigator.clipboard.writeText(text); notice(confirmation); } }
   catch { notice('Could not copy to the clipboard.', 'error'); }
 };
-byId('copyLink').onclick = () => copy(snapshot.share, 'Workspace link copied.');
+byId('quickCopy').onclick = byId('copyLink').onclick = () => copy(snapshot.share, 'Workspace link copied.');
 byId('copyDirect').onclick = () => copy(snapshot.direct, 'Direct IP link copied.');
 byId('copyClipboard').onclick = () => copy(byId('clipboardText').value, 'Text copied.');
 byId('pasteClipboard').onclick = async () => {
@@ -185,12 +193,7 @@ document.addEventListener('paste', async event => {
     }
   } catch (error) { notice(error.message, 'error'); }
 });
-byId('refreshFiles').onclick = refresh;
-byId('filesRoot').onclick = refresh;
-byId('switchFileView').onclick = () => {
-  grid = !grid;
-  byId('files').className = 'explorer-items ' + (grid ? 'explorer-grid' : 'explorer-list');
-};
+byId('dismissNotice').onclick = () => notice('');
 byId('themeToggle').onclick = () => {
   const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   invoke('theme', { theme: next }).catch(error => notice(error.message, 'error'));

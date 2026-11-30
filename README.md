@@ -1,6 +1,6 @@
 # Airdrop for Linux
 
-Share files and clipboard text across your Tailscale network. The Linux desktop app bundles its own Tailscale client and keeps the original workspace layout.
+Share files and clipboard text across your Tailscale network. The Linux desktop app bundles its own Tailscale client. Its workspace brings file import and the device connection together on the Transfer tab.
 
 ## Download
 
@@ -20,4 +20,4 @@ cargo test --locked --features desktop
 bash scripts/package-rust-desktop.sh
 ```
 
-Rust runs the desktop controller, storage, clipboard, and HTTP workspace. The packaged desktop window uses a small Electron shell for the classic UI and the system clipboard and drag-and-drop APIs. The app connects to Tailscale through the bundled Go `tsnet` helper. See the [Linux guide](docs/rust-desktop-tr.md) and [product roadmap](PRODUCT.md).
+Rust runs the desktop controller, storage, clipboard, and HTTP workspace. The packaged desktop window uses a small Electron shell for the desktop UI and the system clipboard and drag-and-drop APIs. The app connects to Tailscale through the bundled Go `tsnet` helper. See the [Linux guide](docs/rust-desktop-tr.md) and [product roadmap](PRODUCT.md).

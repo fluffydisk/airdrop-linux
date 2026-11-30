@@ -58,7 +58,7 @@ app.whenReady().then(() => {
   });
   const window = new BrowserWindow({
     width: 1080, height: 840, minWidth: 620, minHeight: 650,
-    title: 'Airdrop', backgroundColor: '#191c21', autoHideMenuBar: true,
+    title: 'Airdrop', backgroundColor: '#f5f6f0', autoHideMenuBar: true,
     icon: path.join(__dirname, 'icon-192.png'),
     webPreferences: {
       partition: local, sandbox: true, contextIsolation: true, nodeIntegration: false,

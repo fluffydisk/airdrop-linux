@@ -1,109 +1,133 @@
 <!doctype html>
-<html lang="en" data-theme="dark" data-accent="purple">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Airdrop</title>
-<link rel="stylesheet" href="style.css"><link rel="stylesheet" href="explorer.css"><script src="desktop.js" defer></script></head>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Airdrop</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="desktop.js" defer></script>
+</head>
 <body>
 <a class="skip-link" href="#mainContent">Skip to workspace</a>
 <svg class="svg-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
-<symbol id="i-back" viewBox="0 0 24 24"><path d="M19 12H5m7-7-7 7 7 7"/></symbol>
-<symbol id="i-forward" viewBox="0 0 24 24"><path d="M5 12h14m-7-7 7 7-7 7"/></symbol>
-<symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5m-7 7 7-7 7 7"/></symbol>
-<symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7M5 9v12h5v-7h4v7h5V9"/></symbol>
-<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-1l2 6M4 12l2 6a7 7 0 0 0 12-1"/></symbol>
 <symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z M22 2 11 13"/></symbol>
 <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
-<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
 <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></symbol>
 <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
 <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M7 17 17 7M7 7h10v10"/></symbol>
 <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
 <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6M8 13h8M8 17h5"/></symbol>
-<symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
 <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
 <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="13" rx="2"/><path d="M8 21h8m-4-5v5"/></symbol>
 <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
 <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
 </defs></svg>
-<div class="app-shell">
-<aside class="sidebar">
-  <a class="brand" href="#transfer" aria-label="Airdrop home"><span class="brand-mark"><svg aria-hidden="true"><use href="#i-send"/></svg></span><span>Airdrop<span class="brand-caption">For Linux</span></span></a>
-  <nav aria-label="Main navigation">
-    <button class="nav-item" data-view="transfer"><svg aria-hidden="true"><use href="#i-grid"/></svg>Transfer</button>
-    <button class="nav-item" data-view="files"><svg aria-hidden="true"><use href="#i-folder"/></svg>Files</button>
-    <button class="nav-item" data-view="clipboard"><svg aria-hidden="true"><use href="#i-file"/></svg>Clipboard</button>
-    <button class="nav-item" data-view="settings"><svg aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
-  </nav>
-  <div class="sidebar-bottom">
-    <button class="nav-item" data-action="folder"><svg aria-hidden="true"><use href="#i-folder"/></svg>Shared folder<svg class="trailing" aria-hidden="true"><use href="#i-arrow"/></svg></button>
-    <button class="nav-item" data-action="browser"><svg aria-hidden="true"><use href="#i-arrow"/></svg>Open web app</button>
-    <div class="device-card"><span class="device-icon"><svg aria-hidden="true"><use href="#i-monitor"/></svg></span><div><strong id="deviceName">This computer</strong><span>Your local workspace</span></div><span class="device-dot"></span></div>
+<header class="app-header">
+  <div class="header-content">
+    <a href="#transfer" class="brand" aria-label="Airdrop home">
+      <span class="brand-mark"><svg aria-hidden="true"><use href="#i-send"/></svg></span>
+      <span>Airdrop</span>
+    </a>
+    <div class="header-actions">
+      <button id="sharingStatus" class="connection-pill" data-view="settings" aria-label="Connection settings" data-status="offline">Local workspace</button>
+      <button id="themeToggle" class="icon-button" aria-label="Switch to dark theme" title="Switch theme"><svg aria-hidden="true"><use href="#i-sun"/></svg></button>
+    </div>
+    <nav class="tabs" aria-label="Main navigation">
+      <button data-view="transfer">Transfer</button>
+      <button data-view="files">Files</button>
+      <button data-view="clipboard">Clipboard</button>
+      <button data-view="settings">Settings</button>
+    </nav>
   </div>
-</aside>
-<div class="workspace">
-  <header class="topbar"><span class="breadcrumb">Workspace <span>/</span> <strong id="viewLabel">Transfer</strong></span><div class="topbar-actions">
-    <button class="connection connection-button" id="sharingStatus" data-view="settings" aria-label="Open connection settings">Local workspace</button>
-    <span class="connection" id="health" data-status="ready" role="status">Local workspace ready</span>
-    <button class="icon-button" id="themeToggle" aria-label="Switch theme" title="Switch theme"><svg aria-hidden="true"><use href="#i-sun"/></svg></button>
-  </div></header>
-  <main id="mainContent" tabindex="-1">
-    <section class="view" id="view-transfer">
-      <div class="page-heading"><h1>Transfer</h1><p>Share with your connected devices. Keep your files close.</p></div>
-      <p id="transferDestination">Destination: Airdrop/</p>
-      <div id="dropZone" class="drop-zone" role="group" aria-label="Drop or choose files">
-        <div class="drop-orbit" aria-hidden="true"><div class="upload-symbol"><svg><use href="#i-upload"/></svg></div></div>
-        <h2>Share files</h2><p>Drop files here, paste with Ctrl+V, or choose files from your computer.</p>
-        <button class="button button-primary" data-action="choose">Choose files<svg class="button-arrow" aria-hidden="true"><use href="#i-arrow"/></svg></button>
-      </div>
-    </section>
-    <section class="view" id="view-files" hidden>
-      <div class="page-heading"><h1>Files</h1><p>Save a copy or drag a file into another application.</p></div>
-      <div class="explorer" aria-label="Shared files">
-        <div class="explorer-toolbar">
-          <button data-action="choose">Upload</button>
-          <button id="refreshFiles" aria-label="Refresh files"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button>
-          <button id="switchFileView">Grid / List</button>
-          <button data-action="folder">Open folder location</button>
-        </div>
-        <nav class="explorer-crumbs" aria-label="Folder path"><button id="filesRoot">Airdrop</button></nav>
-        <div id="files" class="explorer-items explorer-grid" role="group"></div>
-      </div>
-    </section>
-    <div class="result" id="workspaceNotice" role="status" hidden></div>
-    <section class="view" id="view-clipboard" hidden>
-      <div class="page-heading"><h1>Clipboard</h1><p>Paste text from this computer, or pick up text shared by another device.</p></div>
-      <section class="settings-card">
-        <label class="field-label" for="clipboardText">Clipboard text</label>
-        <textarea id="clipboardText" rows="10" placeholder="Paste or type text to share…" spellcheck="false"></textarea>
-        <div class="clipboard-actions">
-          <button class="button" id="pasteClipboard">Paste from computer</button>
-          <button class="button" id="loadClipboard">Load shared text</button>
-          <button class="button" id="copyClipboard">Copy to computer</button>
-          <button class="button button-primary" id="saveClipboard">Share text</button>
-        </div>
-        <p class="field-help">Share text replaces the shared clipboard on your devices. Load shared text replaces the text in this editor. Text only, up to 1 MiB.</p>
+</header>
+<main id="mainContent" class="workspace" tabindex="-1">
+  <section id="view-transfer">
+    <div class="page-heading">
+      <h1>Send files</h1>
+      <p>Add files here, then open the workspace on your other device.</p>
+    </div>
+    <div class="transfer-layout">
+      <section id="dropZone" class="drop-zone" aria-labelledby="dropTitle">
+        <div class="drop-symbol"><svg aria-hidden="true"><use href="#i-upload"/></svg></div>
+        <h2 id="dropTitle">Drop files here</h2>
+        <p>Or paste a file or screenshot with <kbd>Ctrl</kbd> + <kbd>V</kbd></p>
+        <button class="button primary" data-action="choose">Choose files</button>
       </section>
-    </section>
-    <section class="view" id="view-settings" hidden>
-      <div class="page-heading"><h1>Settings</h1></div>
-      <details class="settings-card" open><summary>Device connection</summary>
-        <h2>Tailscale</h2><p id="connectionMessage" role="status"></p><p class="field-help" id="systemWarning" hidden></p>
-        <div class="clipboard-actions">
-          <button class="button button-primary" id="connect" data-action="connect">Connect Tailscale</button>
-          <button class="button" id="login" data-action="login" hidden>Open Tailscale sign-in</button>
-          <button class="button" id="copyLink" hidden>Copy workspace link</button>
-          <button class="button" id="copyDirect" hidden>Copy direct IP link</button>
-          <button class="button" id="dns" data-action="dns" hidden>Open tailnet DNS settings</button>
-          <button class="button" id="disconnect" data-action="disconnect" hidden>Disconnect</button>
-          <button class="text-button" id="local" data-action="local">Use local workspace</button>
+      <section class="panel device-panel" aria-labelledby="deviceTitle">
+        <div class="panel-icon"><svg aria-hidden="true"><use href="#i-lock"/></svg></div>
+        <h2 id="deviceTitle">Device connection</h2>
+        <p id="quickConnection" class="muted" role="status">Connect Tailscale to open this workspace on your other devices.</p>
+        <p id="quickWarning" class="warning" hidden></p>
+        <div class="device-actions">
+          <button class="button primary" id="quickConnect" data-action="connect" hidden>Connect Tailscale</button>
+          <button class="button primary" id="quickLogin" data-action="login" hidden>Open Tailscale sign-in</button>
+          <button class="button primary" id="quickCopy" hidden>Copy workspace link</button>
+          <button class="button quiet" id="local" data-action="local" hidden>Continue locally</button>
+          <button class="button quiet" data-view="settings">Connection settings</button>
         </div>
-      </details>
-      <section class="settings-card">
+      </section>
+    </div>
+  </section>
+
+  <section id="view-files" hidden>
+    <div class="page-heading heading-actions">
+      <div><h1>Files</h1><p>Drag a shared file into another app or save a copy.</p></div>
+      <button class="button primary" data-action="choose"><svg aria-hidden="true"><use href="#i-upload"/></svg>Add files</button>
+    </div>
+    <div class="panel file-panel">
+      <div class="file-toolbar">
+        <strong id="fileCount">0 files</strong>
+        <button class="button quiet" data-action="folder"><svg aria-hidden="true"><use href="#i-folder"/></svg>Open shared folder</button>
+      </div>
+      <div id="files" class="file-list" role="group" aria-label="Shared files"></div>
+    </div>
+  </section>
+
+  <section id="view-clipboard" hidden>
+    <div class="page-heading"><h1>Clipboard</h1><p>Share or pick up text on devices connected to this workspace.</p></div>
+    <section class="panel clipboard-panel" aria-label="Shared text">
+      <label for="clipboardText">Clipboard text</label>
+      <textarea id="clipboardText" rows="9" placeholder="Paste or type text…" spellcheck="false"></textarea>
+      <div class="clipboard-actions">
+        <button class="button quiet" id="pasteClipboard">Paste from computer</button>
+        <button class="button quiet" id="loadClipboard">Load shared text</button>
+        <button class="button quiet" id="copyClipboard">Copy to computer</button>
+        <button class="button primary" id="saveClipboard">Share text</button>
+      </div>
+    </section>
+  </section>
+
+  <section id="view-settings" hidden>
+    <div class="page-heading"><h1>Settings</h1></div>
+    <div class="settings-layout">
+      <section class="panel settings-panel">
+        <h2>Tailscale</h2>
+        <p id="connectionMessage" class="muted" role="status"></p>
+        <p id="systemWarning" class="warning" hidden></p>
+        <div class="button-group">
+          <button class="button primary" id="connect" data-action="connect" hidden>Connect Tailscale</button>
+          <button class="button primary" id="login" data-action="login" hidden>Open Tailscale sign-in</button>
+          <button class="button primary" id="copyLink" hidden>Copy workspace link</button>
+          <button class="button quiet" id="copyDirect" hidden>Copy direct IP link</button>
+          <button class="button quiet" id="dns" data-action="dns" hidden>Open tailnet DNS settings</button>
+          <button class="button quiet" id="disconnect" data-action="disconnect" hidden>Disconnect</button>
+        </div>
+      </section>
+      <section class="panel settings-panel">
         <h2>Updates</h2>
-        <p>Installed version <strong id="applicationVersion"></strong></p>
-        <button class="button" data-action="updates">Open downloads</button>
+        <p class="muted">Installed version <strong id="applicationVersion"></strong></p>
+        <button class="button quiet" data-action="updates">Open downloads<svg aria-hidden="true"><use href="#i-arrow"/></svg></button>
       </section>
-    </section>
-  </main>
+    </div>
+  </section>
+</main>
+<footer class="workspace-footer">
+  <span><svg aria-hidden="true"><use href="#i-monitor"/></svg><span id="deviceName">This computer</span></span>
+  <button class="text-link" data-action="browser">Open in browser<svg aria-hidden="true"><use href="#i-arrow"/></svg></button>
+</footer>
+<div id="workspaceNotice" class="notice" hidden>
+  <span id="noticeText" role="status"></span>
+  <button type="button" class="icon-button" id="dismissNotice" aria-label="Dismiss message"><svg aria-hidden="true"><use href="#i-x"/></svg></button>
 </div>
-</div>
-</body></html>
+</body>
+</html>

@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: rust-desktop-release
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -91,6 +91,7 @@ jobs:
             cd release
             sha256sum airdrop-linux-rust-x86_64.tar.gz airdrop-linux-rust-aarch64.tar.gz > SHA256SUMS
           )
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
           gh release create "$tag" release/airdrop-linux-rust-{x86_64,aarch64}.tar.gz release/SHA256SUMS \
             --target "$GITHUB_SHA" --title "Airdrop for Linux $version" \
             --notes-file "docs/releases/$tag.md" --latest

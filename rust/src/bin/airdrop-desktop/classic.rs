@@ -16,7 +16,6 @@ use tokio::sync::oneshot;
 use super::{Desktop, SystemTailscale};
 
 const STYLE: &str = include_str!("classic.css");
-const EXPLORER: &str = include_str!("explorer.css");
 const PAGE: &str = include_str!("classic.html");
 const SCRIPT: &str = include_str!("classic.js");
 
@@ -62,10 +61,6 @@ pub fn run(mut app: Desktop, shell: &Path) -> Result<(), Box<dyn std::error::Err
         .route(
             "/style.css",
             get(|| async { ([("content-type", "text/css")], STYLE) }),
-        )
-        .route(
-            "/explorer.css",
-            get(|| async { ([("content-type", "text/css")], EXPLORER) }),
         )
         .route(
             "/desktop.js",
@@ -190,7 +185,7 @@ fn state(app: &Desktop) -> Value {
         "files": app.files, "clipboard": app.clipboard, "warning": warning,
         "device": &*DEVICE,
         "version": env!("CARGO_PKG_VERSION"),
-        "theme": app.preferences.theme.as_deref().unwrap_or("dark"),
+        "theme": app.preferences.theme.as_deref().unwrap_or("light"),
     })
 }
 
