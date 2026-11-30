@@ -1,0 +1,53 @@
+name: Build the Rust Flatpak upgrade
+
+on:
+  push:
+    branches: [main, rust/flatpak-updates]
+    paths: ['rust/**', 'packaging/classic-desktop/**', 'packaging/flatpak/**', 'scripts/*flatpak*', '.github/workflows/flatpak-desktop.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airdrop-flatpak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    if: github.repository == 'fluffydisk/airdrop-linux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Flatpak tooling and verified runtimes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak ostree libglib2.0-dev dbus-x11 python3-gi xvfb xauth xdotool
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08 org.electronjs.Electron2.BaseApp//26.08
+      - name: Build the Rust desktop and the existing Flatpak app ref
+        run: |
+          bash scripts/package-rust-desktop.sh "$RUNNER_TEMP/archive"
+          bash scripts/package-flatpak.sh "$RUNNER_TEMP/archive/airdrop-linux-rust-x86_64.tar.gz" "$RUNNER_TEMP/candidate" "$GITHUB_RUN_ID"
+      - name: Verify the update portal and an in-place signed upgrade
+        run: |
+          cc -Wall -Wextra -Werror packaging/flatpak/update-portal.c -o "$RUNNER_TEMP/airdrop-update-portal" $(pkg-config --cflags --libs gio-2.0)
+          dbus-run-session -- /usr/bin/python3 packaging/flatpak/test-update-portal.py "$RUNNER_TEMP/airdrop-update-portal"
+          curl -fsSL --retry 4 https://github.com/fluffydisk/airdrop-linux/releases/download/v1.5.0/airdrop-linux-1.5.0-x86_64-reference-r2.flatpak -o "$RUNNER_TEMP/r2.flatpak"
+          printf '%s  %s\n' 9dcc5d18450eb1404ce1615ebf4cf55dac03eeb09958dc4c767353dfd0cfb9df "$RUNNER_TEMP/r2.flatpak" | sha256sum --check
+          export XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/flatpak-runtime.XXXXXX")"
+          dbus-run-session -- bash scripts/test-flatpak-upgrade.sh "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/r2.flatpak"
+      - name: Upload the validated unsigned candidate
+        run: |
+          mkdir -p "$RUNNER_TEMP/staged"
+          tar -cf "$RUNNER_TEMP/staged/candidate.tar" -C "$RUNNER_TEMP/candidate" .
+          cd "$RUNNER_TEMP/staged"
+          sha256sum candidate.tar > candidate.tar.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-candidate
+          path: ${{ runner.temp }}/staged/
+          if-no-files-found: error

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Airdrop Linux
+Comment=Share files and clipboard across your devices
+Exec=airdrop-desktop
+Icon=io.github.fluffydisk.airdrop-linux
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=files;transfer;clipboard;sharing;
+StartupWMClass=io.github.fluffydisk.airdrop-linux

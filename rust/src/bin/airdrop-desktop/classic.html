@@ -116,7 +116,9 @@
       <section class="panel settings-panel">
         <h2>Updates</h2>
         <p class="muted">Installed version <strong id="applicationVersion"></strong></p>
-        <button class="button quiet" data-action="updates">Open downloads<svg aria-hidden="true"><use href="#i-arrow"/></svg></button>
+        <p id="updateStatus" class="muted" role="status" hidden></p>
+        <button class="button quiet" id="updateFlatpak" data-action="update-flatpak" hidden>Check for updates</button>
+        <button class="button quiet" id="openDownloads" data-action="updates">Open downloads<svg aria-hidden="true"><use href="#i-arrow"/></svg></button>
       </section>
     </div>
   </section>

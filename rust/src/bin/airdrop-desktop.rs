@@ -2,6 +2,8 @@
 mod classic;
 #[path = "airdrop-desktop/connection.rs"]
 mod connection;
+#[path = "airdrop-desktop/updates.rs"]
+mod updates;
 
 use std::fs::{self, File};
 use std::io;
@@ -53,6 +55,7 @@ struct Desktop {
     snapshot: Option<mpsc::Receiver<Snapshot>>,
     jobs: mpsc::Sender<String>,
     results: mpsc::Receiver<String>,
+    update: Option<tokio::sync::watch::Receiver<updates::Update>>,
 }
 
 struct Snapshot {
@@ -118,7 +121,11 @@ fn data_root() -> io::Result<PathBuf> {
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")))
         .ok_or_else(|| io::Error::other("Could not find the user data directory"))?;
-    Ok(base.join("airdrop-linux-rust"))
+    Ok(base.join(if updates::is_flatpak() {
+        "airdrop"
+    } else {
+        "airdrop-linux-rust"
+    }))
 }
 
 impl Desktop {
@@ -194,6 +201,7 @@ impl Desktop {
             snapshot: None,
             jobs,
             results,
+            update: None,
         };
         if app.preferences.reconnect {
             app.connect();
@@ -214,6 +222,20 @@ impl Desktop {
         if let Err(error) = result {
             self.notice = format!("Could not save preferences. {error}");
         }
+    }
+
+    fn update_flatpak(&mut self) {
+        if !updates::is_flatpak()
+            || self
+                .update
+                .as_ref()
+                .is_some_and(|update| update.borrow().running())
+        {
+            return;
+        }
+        let (sender, receiver) = tokio::sync::watch::channel(updates::Update::Checking);
+        self.update = Some(receiver);
+        self.runtime.spawn(updates::install(sender));
     }
 
     fn connect(&mut self) {

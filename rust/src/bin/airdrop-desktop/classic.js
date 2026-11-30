@@ -26,6 +26,25 @@ function notice(text, kind = '') {
   banner.hidden = !text;
 }
 
+function showUpdates(update) {
+  const button = byId('updateFlatpak');
+  const status = byId('updateStatus');
+  button.hidden = status.hidden = !update;
+  byId('openDownloads').hidden = Boolean(update);
+  if (!update) return;
+  const messages = {
+    ready: 'Updates are installed by Flatpak.',
+    checking: 'Checking the installed Flatpak channel. Confirm the system prompt if it appears.',
+    installing: 'Installing update… ' + update.percent + '%',
+    current: 'Airdrop is up to date.',
+    installed: 'Update installed. Close and reopen Airdrop to use it.',
+    failed: 'Flatpak could not complete the update. Try again after checking your connection.',
+  };
+  const message = messages[update.status];
+  if (status.textContent !== message) status.textContent = message;
+  button.disabled = ['checking', 'installing', 'installed'].includes(update.status);
+}
+
 async function invoke(action, fields = {}) {
   const reply = await fetch('action', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -78,6 +97,7 @@ async function refresh() {
     snapshot = next;
     byId('deviceName').textContent = next.device;
     byId('applicationVersion').textContent = next.version;
+    showUpdates(next.flatpakUpdate);
     byId('sharingStatus').textContent = next.share ? 'Tailscale connected' : next.connecting ? 'Tailscale connecting…' : 'Local workspace';
     byId('sharingStatus').dataset.status = next.share ? 'ready' : next.connecting ? 'connecting' : 'offline';
     document.documentElement.dataset.theme = next.theme;

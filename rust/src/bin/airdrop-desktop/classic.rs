@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use super::{Desktop, SystemTailscale};
+use super::{Desktop, SystemTailscale, updates};
 
 const STYLE: &str = include_str!("classic.css");
 const PAGE: &str = include_str!("classic.html");
@@ -33,6 +33,7 @@ enum Action {
     Login,
     Dns,
     Updates,
+    UpdateFlatpak,
     Folder,
     Browser,
     Choose,
@@ -185,6 +186,8 @@ fn state(app: &Desktop) -> Value {
         "files": app.files, "clipboard": app.clipboard, "warning": warning,
         "device": &*DEVICE,
         "version": env!("CARGO_PKG_VERSION"),
+        "flatpakUpdate": updates::is_flatpak().then(|| app.update.as_ref()
+            .map_or(updates::Update::Ready, |update| *update.borrow())),
         "theme": app.preferences.theme.as_deref().unwrap_or("light"),
     })
 }
@@ -204,6 +207,7 @@ fn apply(app: &mut Desktop, action: Action) {
         }
         Action::Dns => app.open("https://login.tailscale.com/admin/dns"),
         Action::Updates => app.open("https://github.com/fluffydisk/airdrop-linux/releases/latest"),
+        Action::UpdateFlatpak => app.update_flatpak(),
         Action::Folder => app.open(app.folder.clone()),
         Action::Browser => app.open(format!("{}{}", app.origin, app.path)),
         Action::Choose => app.add_files(None),
