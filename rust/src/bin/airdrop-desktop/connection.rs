@@ -5,6 +5,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use airdrop_workspace::demo::tailnet_origin;
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::json;
 use url::Url;
@@ -17,6 +20,7 @@ pub struct Event {
     #[serde(rename = "authURL")]
     auth_url: String,
     origin: String,
+    direct_origin: String,
     ready: bool,
 }
 
@@ -27,19 +31,86 @@ impl Event {
     }
 
     pub fn share_url(&self, path: &str) -> Option<Url> {
-        let url = Url::parse(&self.origin).ok()?;
-        if !self.ready
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || tailnet_origin(url.host_str()?).as_deref()
-                != Some(&url.origin().ascii_serialization())
-        {
-            return None;
-        }
-        url.join(path).ok()
+        self.ready.then_some(())?;
+        workspace_url(&self.origin, path)
+    }
+
+    pub fn direct_url(&self, path: &str) -> Option<Url> {
+        self.ready.then_some(())?;
+        workspace_url(&self.direct_origin, path).filter(|url| url.scheme() == "http")
+    }
+}
+
+fn workspace_url(origin: &str, path: &str) -> Option<Url> {
+    let url = Url::parse(origin).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || tailnet_origin(url.host_str()?).as_deref() != Some(&url.origin().ascii_serialization())
+    {
+        return None;
+    }
+    url.join(path).ok()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SystemTailscale {
+    #[default]
+    Inactive,
+    Running,
+    Detected,
+}
+
+pub async fn watch_system_tailscale(updates: tokio::sync::watch::Sender<SystemTailscale>) {
+    loop {
+        let socket = Path::new("/var/run/tailscale/tailscaled.sock");
+        let status = tokio::time::timeout(Duration::from_secs(2), system_status(socket)).await;
+        let status = match status {
+            Ok(Ok(status)) => status,
+            _ if socket.exists() || Path::new("/sys/class/net/tailscale0").exists() => {
+                SystemTailscale::Detected
+            }
+            _ => SystemTailscale::Inactive,
+        };
+        updates.send_if_modified(|last| {
+            let changed = *last != status;
+            *last = status;
+            changed
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn system_status(
+    socket: &Path,
+) -> Result<SystemTailscale, Box<dyn std::error::Error + Send + Sync>> {
+    let stream = tokio::net::UnixStream::connect(socket).await?;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .uri("/localapi/v0/status?peers=false")
+                .header("host", "local-tailscaled.sock")
+                .header("connection", "close")
+                .body(Empty::<Bytes>::new())?,
+        )
+        .await?;
+    if !response.status().is_success() {
+        return Ok(SystemTailscale::Detected);
+    }
+    let body = Limited::new(response.into_body(), 256 * 1024)
+        .collect()
+        .await?
+        .to_bytes();
+    let status: serde_json::Value = serde_json::from_slice(&body)?;
+    match status["BackendState"].as_str() {
+        Some("Running") => Ok(SystemTailscale::Running),
+        Some(_) => Ok(SystemTailscale::Inactive),
+        None => Ok(SystemTailscale::Detected),
     }
 }
 
@@ -161,16 +232,44 @@ mod tests {
         event.auth_url = "https://login.tailscale.com.invalid/a/demo".into();
         assert!(event.login_url().is_none());
         event.origin = "https://host.example.ts.net".into();
+        event.direct_origin = "http://100.64.0.30".into();
         assert_eq!(
             event.share_url("/secret/").unwrap().as_str(),
             "https://host.example.ts.net/secret/"
         );
+        assert_eq!(
+            event.direct_url("/secret/").unwrap().as_str(),
+            "http://100.64.0.30/secret/"
+        );
         event.ready = false;
         assert!(event.share_url("/secret/").is_none());
+        assert!(event.direct_url("/secret/").is_none());
         event.ready = true;
         event.origin = "http://100.64.0.30".into();
         assert!(event.share_url("/secret/").is_some());
         event.origin = "http://192.168.1.30".into();
         assert!(event.share_url("/secret/").is_none());
+    }
+
+    #[tokio::test]
+    async fn detects_a_running_system_tailscale_through_its_local_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("tailscaled.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let received = stream.read(&mut request).await.unwrap();
+            assert!(
+                request[..received].starts_with(b"GET /localapi/v0/status?peers=false HTTP/1.1")
+            );
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"BackendState\":\"Running\"}").await.unwrap();
+        });
+        assert_eq!(
+            system_status(&socket).await.unwrap(),
+            SystemTailscale::Running
+        );
+        daemon.await.unwrap();
     }
 }

@@ -10,7 +10,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use airdrop_workspace::{Entry, Workspace, demo::Server, sort_entries};
-use connection::{Connection, Event};
+use connection::{Connection, Event, SystemTailscale, watch_system_tailscale};
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,7 @@ struct Desktop {
     preferences: Preferences,
     connection: Option<Connection>,
     event: Event,
+    system_tailscale: tokio::sync::watch::Receiver<SystemTailscale>,
     files: Vec<Entry>,
     clipboard: String,
     clipboard_saved: String,
@@ -143,6 +144,9 @@ impl Desktop {
             .map(PathBuf::from)
             .unwrap_or(std::env::current_exe()?.with_file_name("airdrop-tsnet"));
         let (jobs, results) = mpsc::channel();
+        let (system_updates, system_tailscale) =
+            tokio::sync::watch::channel(SystemTailscale::Inactive);
+        runtime.spawn(watch_system_tailscale(system_updates));
         let mut app = Self {
             _runtime: runtime,
             _instance: lock,
@@ -156,6 +160,7 @@ impl Desktop {
             preferences,
             connection: None,
             event: Event::default(),
+            system_tailscale,
             files: Vec::new(),
             clipboard: String::new(),
             clipboard_saved: String::new(),
@@ -342,16 +347,37 @@ impl Desktop {
 
     fn connection_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("Tailscale");
+        let system_status = *self.system_tailscale.borrow();
+        if system_status != SystemTailscale::Inactive {
+            let note = match system_status {
+                SystemTailscale::Running => {
+                    "System Tailscale is already connected. Its routes or DNS settings may interfere with Airdrop. If the link fails, try disconnecting the system connection temporarily."
+                }
+                _ => {
+                    "System Tailscale was detected. If Airdrop cannot connect, check whether the system connection is active."
+                }
+            };
+            ui.label(RichText::new(note).color(Color32::from_rgb(245, 201, 121)));
+        }
         if let Some(link) = self.event.share_url(&self.path) {
-            ui.label(RichText::new("Connected").color(Color32::from_rgb(151, 221, 178)));
-            ui.label("Open this workspace from another device on your tailnet.");
+            ui.label(RichText::new("Tailnet link ready").color(Color32::from_rgb(151, 221, 178)));
+            ui.label("Local check passed. The receiving device still needs access to this Airdrop node on the tailnet.");
             ui.horizontal_wrapped(|ui| {
                 if primary(ui, "Copy workspace link").clicked() {
                     ui.ctx().copy_text(link.as_str().to_owned());
                     self.notice = "Workspace link copied.".into();
                 }
-                if ui.button("Open workspace link").clicked() {
-                    self.open(link.as_str());
+                if let Some(direct) = self
+                    .event
+                    .direct_url(&self.path)
+                    .filter(|direct| direct != &link)
+                    && ui.button("Copy direct IP link").clicked()
+                {
+                    ui.ctx().copy_text(direct.as_str().to_owned());
+                    self.notice = "Direct IP link copied.".into();
+                }
+                if ui.button("Open local workspace").clicked() {
+                    self.open(format!("{}{}", self.origin, self.path));
                 }
                 if ui.button("Disconnect").clicked() {
                     self.disconnect();

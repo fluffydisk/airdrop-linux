@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -33,11 +32,12 @@ type config struct {
 	Workspace bool   `json:"workspace,omitempty"`
 }
 type event struct {
-	State   string `json:"state"`
-	AuthURL string `json:"authURL,omitempty"`
-	Origin  string `json:"origin,omitempty"`
-	Message string `json:"message,omitempty"`
-	Ready   bool   `json:"ready"`
+	State        string `json:"state"`
+	AuthURL      string `json:"authURL,omitempty"`
+	Origin       string `json:"origin,omitempty"`
+	DirectOrigin string `json:"directOrigin,omitempty"`
+	Message      string `json:"message,omitempty"`
+	Ready        bool   `json:"ready"`
 }
 
 var outputMu sync.Mutex
@@ -48,34 +48,13 @@ func emit(e event) {
 	_ = json.NewEncoder(os.Stdout).Encode(e)
 }
 
-func listenWorkspace(s *tsnet.Server, domains []string, addresses []netip.Addr) (net.Listener, string, error) {
-	if len(domains) != 0 {
-		domain := strings.TrimSuffix(domains[0], ".")
-		if !strings.HasSuffix(domain, ".ts.net") {
-			return nil, "", fmt.Errorf("unexpected tailnet certificate domain")
-		}
-		listener, err := s.ListenTLS("tcp", ":443")
-		return listener, "https://" + domain, err
+func listenHTTPS(s *tsnet.Server, domain string) (net.Listener, string, error) {
+	domain = strings.TrimSuffix(domain, ".")
+	if !strings.HasSuffix(domain, ".ts.net") {
+		return nil, "", fmt.Errorf("unexpected tailnet certificate domain")
 	}
-	var address netip.Addr
-	for _, candidate := range addresses {
-		if candidate.Is4() {
-			address = candidate
-			break
-		}
-		if candidate.Is6() && !address.IsValid() {
-			address = candidate
-		}
-	}
-	if !address.IsValid() {
-		return nil, "", fmt.Errorf("Tailscale has not assigned a workspace address")
-	}
-	host := address.String()
-	if address.Is6() {
-		host = "[" + host + "]"
-	}
-	listener, err := s.Listen("tcp", ":80")
-	return listener, "http://" + host, err
+	listener, err := s.ListenTLS("tcp", ":443")
+	return listener, "https://" + domain, err
 }
 
 func main() {
@@ -142,6 +121,8 @@ func main() {
 	}
 	var server *http.Server
 	var origin string
+	workspace := workspaceRoutes{node: s, target: target, token: cfg.Token}
+	defer workspace.close()
 	loginRequested := false
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -160,6 +141,7 @@ func main() {
 		if statusErr != nil {
 			emit(event{State: "connecting", Message: "Waiting for Tailscale control connectivity…"})
 		} else if st.BackendState != "Running" {
+			workspace.close()
 			if server != nil {
 				_ = server.Close()
 				server = nil
@@ -182,29 +164,23 @@ func main() {
 				message += " Network status: " + strings.Join(st.Health, "; ")
 			}
 			emit(event{State: st.BackendState, AuthURL: st.AuthURL, Message: message})
-		} else if !cfg.Workspace && (len(st.CertDomains) == 0 || st.CurrentTailnet == nil || !st.CurrentTailnet.MagicDNSEnabled) {
+		} else if cfg.Workspace {
+			domains := st.CertDomains
+			if st.CurrentTailnet == nil || !st.CurrentTailnet.MagicDNSEnabled {
+				domains = nil
+			}
+			emit(workspace.check(ctx, domains, st.TailscaleIPs))
+		} else if len(st.CertDomains) == 0 || st.CurrentTailnet == nil || !st.CurrentTailnet.MagicDNSEnabled {
 			emit(event{State: "needs-https", Message: "Enable MagicDNS and HTTPS certificates in your tailnet DNS settings. No HTTPS address is advertised yet."})
 		} else {
 			if server == nil {
-				domains := st.CertDomains
-				if st.CurrentTailnet == nil || !st.CurrentTailnet.MagicDNSEnabled {
-					domains = nil
-				}
-				listener, address, listenErr := listenWorkspace(s, domains, st.TailscaleIPs)
+				listener, address, listenErr := listenHTTPS(s, st.CertDomains[0])
 				if listenErr != nil {
 					emit(event{State: "needs-https", Message: "The tailnet workspace address is not available yet. Check your tailnet DNS or connectivity."})
 				} else {
 					origin = address
 					proxy := httputil.NewSingleHostReverseProxy(target)
 					proxy.ErrorLog = log.New(io.Discard, "", 0)
-					if cfg.Workspace {
-						proxy.Director = nil
-						proxy.Rewrite = func(req *httputil.ProxyRequest) {
-							req.SetURL(target)
-							req.Out.Host = req.In.Host
-							req.Out.Header.Set("X-Airdrop-Tailnet-Proxy", cfg.Token)
-						}
-					}
 					server = &http.Server{Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
 					go func(srv *http.Server) { _ = srv.Serve(listener) }(server)
 					emit(event{State: "checking-https", Origin: origin, Message: "Verifying the tailnet workspace route…"})
@@ -213,11 +189,7 @@ func main() {
 			if server != nil {
 				transport := &http.Transport{DialContext: s.Dial, TLSHandshakeTimeout: 10 * time.Second}
 				client := &http.Client{Transport: transport, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-				healthPath := "/push/health"
-				if cfg.Workspace {
-					healthPath = "/health"
-				}
-				req, _ := http.NewRequestWithContext(ctx, "GET", origin+healthPath, nil)
+				req, _ := http.NewRequestWithContext(ctx, "GET", origin+"/push/health", nil)
 				req.Header.Set("Authorization", "Bearer "+cfg.Token)
 				response, probeErr := client.Do(req)
 				ready := false
@@ -225,12 +197,10 @@ func main() {
 					var health struct {
 						Push  bool `json:"push"`
 						Share bool `json:"share"`
-						Ready bool `json:"ready"`
 					}
 					decodeErr := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&health)
 					response.Body.Close()
-					ready = response.StatusCode == 200 && decodeErr == nil &&
-						((cfg.Workspace && health.Ready) || (!cfg.Workspace && health.Push && health.Share))
+					ready = response.StatusCode == 200 && decodeErr == nil && health.Push && health.Share
 				}
 				transport.CloseIdleConnections()
 				if ready {
