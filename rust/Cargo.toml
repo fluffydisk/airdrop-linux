@@ -1,6 +1,6 @@
 [package]
 name = "airdrop-workspace"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -27,27 +27,11 @@ tokio-util = { version = "0.7", features = ["io-util", "rt"] }
 zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 http-body-util = "0.1"
-base64 = "0.22"
-getrandom = "0.4"
 url = "2"
-web-push = { version = "0.11", default-features = false, features = ["hyper-client"] }
 percent-encoding = "2"
-tower-http = { version = "0.6", default-features = false, features = ["fs"] }
-mime_guess = "2"
-httpdate = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
-chrono = "0.4"
-flate2 = "1"
 icu_collator = "2"
 icu_locale_core = "2"
-dotenvy = "0.15"
 hyper = { version = "1", features = ["client", "http1", "server"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-rustls-pemfile = "2"
-sha2 = "0.10"
-hmac = "0.12"
 subtle = "2"
-native-tls = "0.2"
-tokio-native-tls = "0.3"
-openssl = "0.10"
-mdns-sd = { version = "0.22.0", default-features = false, features = ["async"] }
+chrono = "0.4"

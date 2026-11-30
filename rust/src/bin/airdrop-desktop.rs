@@ -68,6 +68,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Usage: airdrop-desktop [--data-dir DIRECTORY]");
             return Ok(());
         }
+        Some(flag) if flag == "--version" && args.len() == 0 => {
+            println!("airdrop-desktop {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         Some(flag) if flag == "--data-dir" && args.len() == 1 => {
             PathBuf::from(args.next().unwrap())
         }

@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::Path as FilePath;
 use std::sync::Arc;
 
-use crate::{Workspace, clipboard::MAX_TEXT_BYTES, sort_entries, validate_name};
+use crate::{StoredFile, Workspace, clipboard::MAX_TEXT_BYTES, sort_entries, validate_name};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, RawQuery, Request, State};
@@ -19,10 +19,11 @@ use tokio_util::io::ReaderStream;
 
 const UPLOAD_LIMIT: usize = 100 * 1024 * 1024;
 const MULTIPART_OVERHEAD: usize = 16 * 1024;
+pub const UPLOAD_FORM_LIMIT: usize = UPLOAD_LIMIT + MULTIPART_OVERHEAD;
 const STYLE: &str = include_str!("bin/airdrop-demo.css");
 
 struct Demo {
-    workspace: Workspace,
+    workspace: Arc<Workspace>,
     authority: String,
     origin: String,
     base: String,
@@ -67,7 +68,7 @@ impl Server {
             address.to_string()
         };
         let app = Arc::new(Demo {
-            workspace,
+            workspace: Arc::new(workspace),
             origin: format!("http://{authority}"),
             authority,
             base: format!("/{}", uuid::Uuid::new_v4().simple()),
@@ -78,7 +79,7 @@ impl Server {
             .route(&format!("{}/files/{{name}}", app.base), get(download))
             .route(
                 &format!("{}/upload", app.base),
-                post(upload).layer(DefaultBodyLimit::max(UPLOAD_LIMIT + MULTIPART_OVERHEAD)),
+                post(upload).layer(DefaultBodyLimit::max(UPLOAD_FORM_LIMIT)),
             )
             .route("/health", get(health))
             .route(
@@ -234,7 +235,7 @@ async fn home(State(app): State<App>, RawQuery(query): RawQuery) -> Result<Html<
     Ok(Html(format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Airdrop Linux · Rust demo</title><style>{STYLE}</style></head>
+<title>Airdrop Linux</title><style>{STYLE}</style></head>
 <body><main>
 <header><p>Airdrop Linux</p><h1>Shared workspace</h1></header>
 {notice}
@@ -251,7 +252,15 @@ async fn home(State(app): State<App>, RawQuery(query): RawQuery) -> Result<Html<
     )))
 }
 
-async fn upload(State(app): State<App>, mut form: Multipart) -> Result<Redirect, Failure> {
+async fn upload(State(app): State<App>, form: Multipart) -> Result<Redirect, Failure> {
+    receive_upload(app.workspace.clone(), form).await?;
+    Ok(Redirect::to(&format!("{}/?saved=file", app.base)))
+}
+
+pub async fn receive_upload(
+    workspace: Arc<Workspace>,
+    mut form: Multipart,
+) -> Result<StoredFile, Failure> {
     let mut field = form
         .next_field()
         .await
@@ -279,14 +288,11 @@ async fn upload(State(app): State<App>, mut form: Multipart) -> Result<Redirect,
         return Err(BAD_FORM);
     }
     let mut temporary = temporary.into_std().await;
-    let destination = app.clone();
     blocking(move || {
         temporary.rewind()?;
-        destination.workspace.publish(&name, temporary)?;
-        Ok(())
+        workspace.publish(&name, temporary)
     })
-    .await?;
-    Ok(Redirect::to(&format!("{}/?saved=file", app.base)))
+    .await
 }
 
 async fn save_clipboard(State(app): State<App>, mut form: Multipart) -> Result<Redirect, Failure> {

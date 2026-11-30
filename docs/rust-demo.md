@@ -2,7 +2,7 @@
 
 Demo, dosya yükleme, listeleme, indirme ve ortak pano için tek bir Rust ikilisi çalıştırır. Arayüzü sunucu oluşturur. Tarayıcıda JavaScript kapalıyken de kullanılabilir.
 
-Linux'ta derleme için sabitlenmiş Rust araç zinciri, bir C derleyicisi, `pkg-config` ve OpenSSL geliştirme başlıkları gerekir. Depo kökünde çalıştır.
+Linux'ta derleme için sabitlenmiş Rust araç zinciri ve bir C derleyicisi gerekir. Depo kökünde çalıştır.
 
 ```sh
 cargo run --locked --bin airdrop-demo -- ./demo-files

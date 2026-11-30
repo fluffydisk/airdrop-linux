@@ -6,7 +6,7 @@ Paket, önceki masaüstü görünümünü orijinal stil dosyası ve ikonlarla a�
 
 ## Paketi çalıştır
 
-Arşivi çıkardıktan sonra içindeki `bin/airdrop-desktop` dosyasını bir grafik oturumunda aç.
+Arşivi çıkardıktan sonra içindeki `bin/airdrop-desktop` dosyasını bir grafik oturumunda aç. AArch64 cihazlarda dosya adındaki `x86_64` kısmı `aarch64` olur.
 
 ```sh
 tar -xzf airdrop-linux-rust-x86_64.tar.gz
@@ -21,13 +21,13 @@ Alıcı cihazın aynı tailnet’te olduğundan ve ağ kurallarının Airdrop ci
 
 Bağlantıyı bilen ve tailnet kuralları tarafından izin verilen cihazlar dosya ve panoyu okuyup yazabilir. Uygulama kapanınca paylaşım durur. Sonraki açılışta Tailscale kimliği korunur ve çalışma alanı bağlantısı yenilenir.
 
-**Use local workspace** ile bağlantıyı daha sonra kurabilirsin. Dosyaları pencereye bırakabilir veya **Transfer** altında **Choose files** ile seçebilirsin. Aynı adlı dosyaya numara eklenir. **Shared folder** dosya yöneticisini açar. **Files** altında **Save a copy** ile dosyayı başka bir klasöre kaydedebilirsin. **Clipboard** altında **Share text** metni çalışma alanına kaydeder. **Copy to computer** metni sistem panosuna alır. Tarayıcıdan en fazla 100 MiB boyutunda tek dosya yüklenebilir.
+**Use local workspace** ile bağlantıyı daha sonra kurabilirsin. Dosyaları pencereye bırakabilir, **Ctrl+V** ile dosya veya görsel yapıştırabilir ya da **Choose files** ile seçebilirsin. Aynı adlı dosyaya numara eklenir. **Shared folder** dosya yöneticisini açar. **Files** altında **Save a copy** ile dosyayı başka bir klasöre kaydedebilir veya dosya kabul eden başka bir uygulamaya sürükleyebilirsin. **Clipboard** altında **Share text** metni çalışma alanına kaydeder. **Copy to computer** metni sistem panosuna alır. Düzenleyicinin dışında metin yapıştırırsan uygulama **Clipboard** görünümünü açar. **Settings** altındaki **Open downloads** kararlı GitHub sürümünü açar. Tarayıcıdan en fazla 100 MiB boyutunda tek dosya yüklenebilir.
 
-Veriler varsayılan olarak `${XDG_DATA_HOME:-$HOME/.local/share}/airdrop-linux-rust` altında saklanır. Ayrı bir deneme için `--data-dir DIRECTORY` kullanabilirsin. Linux’ta pencere için OpenGL, bağlantıları açmak için `xdg-open`, yerel dosya seçim penceresi için masaüstünün XDG portalı gerekir.
+Veriler varsayılan olarak `${XDG_DATA_HOME:-$HOME/.local/share}/airdrop-linux-rust` altında saklanır. Ayrı bir deneme için `--data-dir DIRECTORY` kullanabilirsin. Linux’ta bağlantıları açmak için `xdg-open`, yerel dosya seçim penceresi için masaüstünün XDG portalı gerekir.
 
 ## Paketi derle
 
-Depo kökünde sabitlenmiş Rust araç zinciri, C derleyicisi, `pkg-config`, OpenSSL geliştirme başlıkları, Node.js ve npm, `curl`, `unzip` ve `tar` ile aşağıdaki komutu çalıştır. Derleme betiği sabitlenmiş Go araç zincirini ve Tailscale kaynak bağımlılıklarını doğrular.
+Depo kökünde sabitlenmiş Rust araç zinciri, bir C derleyicisi, Python 3, `curl`, `unzip` ve `tar` ile aşağıdaki komutu çalıştır. Derleme betiği sabitlenmiş Go araç zincirini ve Tailscale kaynak bağımlılıklarını doğrular.
 
 ```sh
 bash scripts/package-rust-desktop.sh

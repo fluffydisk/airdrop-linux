@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use axum::extract::State;
+use airdrop_workspace::{StoredFile, Workspace, demo};
+use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
@@ -14,9 +15,8 @@ use tokio::sync::oneshot;
 
 use super::{Desktop, SystemTailscale};
 
-const OLD_HTML: &str = include_str!("../../../../desktop/index.html");
-const OLD_CSS: &str = include_str!("../../../../desktop/style.css");
-const EXPLORER: &str = include_str!("../../../../ui/explorer.css");
+const STYLE: &str = include_str!("classic.css");
+const EXPLORER: &str = include_str!("explorer.css");
 const PAGE: &str = include_str!("classic.html");
 const SCRIPT: &str = include_str!("classic.js");
 
@@ -33,6 +33,7 @@ enum Action {
     Local,
     Login,
     Dns,
+    Updates,
     Folder,
     Browser,
     Choose,
@@ -46,6 +47,7 @@ enum Action {
 struct Bridge {
     origin: String,
     mailbox: mpsc::Sender<Request>,
+    store: Arc<Workspace>,
 }
 
 pub fn run(mut app: Desktop, shell: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -59,7 +61,7 @@ pub fn run(mut app: Desktop, shell: &Path) -> Result<(), Box<dyn std::error::Err
         .route("/", get(page))
         .route(
             "/style.css",
-            get(|| async { ([("content-type", "text/css")], OLD_CSS) }),
+            get(|| async { ([("content-type", "text/css")], STYLE) }),
         )
         .route(
             "/explorer.css",
@@ -71,9 +73,14 @@ pub fn run(mut app: Desktop, shell: &Path) -> Result<(), Box<dyn std::error::Err
         )
         .route("/state", get(snapshot))
         .route("/action", post(action))
+        .route(
+            "/upload",
+            post(upload).layer(DefaultBodyLimit::max(demo::UPLOAD_FORM_LIMIT)),
+        )
         .with_state(Bridge {
             origin: origin.clone(),
             mailbox,
+            store: app.store.clone(),
         });
     let router = Router::new().nest(&format!("{prefix}/"), router);
     app.runtime.spawn(async move {
@@ -82,6 +89,7 @@ pub fn run(mut app: Desktop, shell: &Path) -> Result<(), Box<dyn std::error::Err
     let mut display = Command::new(shell.join("electron"))
         .arg(shell.join("resources/app"))
         .env("AIRDROP_CLASSIC_URL", format!("{origin}{prefix}/"))
+        .env("AIRDROP_CLASSIC_FILES", app.folder.canonicalize()?)
         .spawn()?;
     while display.try_wait()?.is_none() {
         app.poll();
@@ -102,17 +110,6 @@ pub fn run(mut app: Desktop, shell: &Path) -> Result<(), Box<dyn std::error::Err
 }
 
 async fn page() -> impl IntoResponse {
-    let icons = OLD_HTML
-        .split_once("<svg class=\"svg-library\"")
-        .unwrap()
-        .1
-        .split_once("</defs></svg>")
-        .unwrap()
-        .0;
-    let html = PAGE.replace(
-        "<!-- ICONS -->",
-        &format!("<svg class=\"svg-library\"{icons}</defs></svg>"),
-    );
     (
         [
             (
@@ -121,7 +118,7 @@ async fn page() -> impl IntoResponse {
             ),
             ("referrer-policy", "no-referrer"),
         ],
-        Html(html),
+        Html(PAGE),
     )
 }
 
@@ -139,13 +136,7 @@ async fn action(
     headers: HeaderMap,
     Json(action): Json<Action>,
 ) -> Result<StatusCode, StatusCode> {
-    if headers
-        .get("origin")
-        .and_then(|origin| origin.to_str().ok())
-        != Some(bridge.origin.as_str())
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    check_origin(&bridge, &headers)?;
     let (tx, rx) = oneshot::channel();
     bridge
         .mailbox
@@ -153,6 +144,26 @@ async fn action(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     rx.await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn check_origin(bridge: &Bridge, headers: &HeaderMap) -> Result<(), StatusCode> {
+    if headers
+        .get("origin")
+        .and_then(|origin| origin.to_str().ok())
+        != Some(bridge.origin.as_str())
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
+async fn upload(
+    State(bridge): State<Bridge>,
+    headers: HeaderMap,
+    form: Multipart,
+) -> Result<Json<StoredFile>, (StatusCode, &'static str)> {
+    check_origin(&bridge, &headers).map_err(|status| (status, "Invalid workspace origin."))?;
+    demo::receive_upload(bridge.store, form).await.map(Json)
 }
 
 fn state(app: &Desktop) -> Value {
@@ -178,6 +189,7 @@ fn state(app: &Desktop) -> Value {
         "direct": app.event.direct_url(&app.path).map(|url| url.to_string()),
         "files": app.files, "clipboard": app.clipboard, "warning": warning,
         "device": &*DEVICE,
+        "version": env!("CARGO_PKG_VERSION"),
         "theme": app.preferences.theme.as_deref().unwrap_or("dark"),
     })
 }
@@ -196,6 +208,7 @@ fn apply(app: &mut Desktop, action: Action) {
             }
         }
         Action::Dns => app.open("https://login.tailscale.com/admin/dns"),
+        Action::Updates => app.open("https://github.com/fluffydisk/airdrop-linux/releases/latest"),
         Action::Folder => app.open(app.folder.clone()),
         Action::Browser => app.open(format!("{}{}", app.origin, app.path)),
         Action::Choose => app.add_files(None),

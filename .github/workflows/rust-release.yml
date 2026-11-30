@@ -1,0 +1,96 @@
+name: Publish stable Rust desktop
+
+on:
+  push:
+    branches: [main]
+    paths: ['rust/Cargo.toml', '.github/workflows/rust-release.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-desktop-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && github.repository == 'fluffydisk/airdrop-linux'
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            architecture: x86_64
+          - runner: ubuntu-24.04-arm
+            architecture: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build portable archive
+        run: bash scripts/package-rust-desktop.sh "$RUNNER_TEMP/airdrop-release"
+      - name: Verify the packaged application
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCHITECTURE"
+          unpacked="$(mktemp -d)"
+          tar -xzf "$RUNNER_TEMP/airdrop-release/airdrop-linux-rust-$ARCHITECTURE.tar.gz" -C "$unpacked"
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "airdrop-workspace").version')"
+          test "$("$unpacked/airdrop-linux-rust/bin/airdrop-desktop" --version)" = "airdrop-desktop $version"
+          test -x "$unpacked/airdrop-linux-rust/bin/airdrop-tsnet"
+          test -x "$unpacked/airdrop-linux-rust/bin/classic/electron"
+          test -s "$unpacked/airdrop-linux-rust/bin/classic/resources/app/main.cjs"
+          test -s "$unpacked/airdrop-linux-rust/licenses/go/LICENSE"
+      - name: Test the Rust workspace and Tailscale proxy
+        if: matrix.architecture == 'x86_64'
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --features desktop
+          go="$PWD/.cache/go-toolchain/x64/go/bin/go"
+          cd network/tsnet
+          GOTOOLCHAIN=local CGO_ENABLED=0 "$go" test -timeout 90s ./...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.architecture }}
+          path: ${{ runner.temp }}/airdrop-release/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          pattern: linux-*
+          merge-multiple: true
+      - name: Publish the stable desktop release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "airdrop-workspace").version')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          if gh release view "$tag" --json tagName > /dev/null 2>&1; then
+            existing="$(git ls-remote origin "refs/tags/$tag" | cut -f1)"
+            test "$existing" = "$GITHUB_SHA"
+            exit 0
+          fi
+          (
+            cd release
+            sha256sum airdrop-linux-rust-x86_64.tar.gz airdrop-linux-rust-aarch64.tar.gz > SHA256SUMS
+          )
+          gh release create "$tag" release/airdrop-linux-rust-{x86_64,aarch64}.tar.gz release/SHA256SUMS \
+            --target "$GITHUB_SHA" --title "Airdrop for Linux $version" \
+            --notes-file "docs/releases/$tag.md" --latest

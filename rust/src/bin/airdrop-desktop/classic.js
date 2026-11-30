@@ -47,6 +47,12 @@ function updateFiles(files) {
     item.innerHTML = '<span class="explorer-symbol"><svg aria-hidden="true"><use href="#i-file"/></svg></span><div class="explorer-details"><span class="explorer-name"></span><small></small></div><button>Save a copy</button>';
     const name = item.querySelector('.explorer-name');
     name.textContent = name.title = file.name;
+    item.draggable = true;
+    item.ondragstart = event => {
+      if (event.target.closest('button')) return;
+      event.preventDefault();
+      window.classic.dragFile(file.name);
+    };
     item.querySelector('small').textContent = file.size + ' bytes';
     item.querySelector('button').onclick = () => invoke('save-file', { name: file.name }).catch(error => notice(error.message, 'error'));
     return item;
@@ -70,6 +76,7 @@ async function refresh() {
     if (next.notice !== snapshot.notice && next.notice) notice(next.notice);
     snapshot = next;
     byId('deviceName').textContent = next.device;
+    byId('applicationVersion').textContent = next.version;
     byId('sharingStatus').textContent = next.share ? 'Connected' : next.connecting ? 'Connecting…' : 'Local workspace';
     byId('sharingStatus').dataset.status = next.share ? 'ready' : next.connecting ? 'connecting' : 'offline';
     document.documentElement.dataset.theme = next.theme;
@@ -116,13 +123,67 @@ byId('saveClipboard').onclick = () => {
   invoke('save-clipboard', { text }).then(() => { savedClipboard = snapshot.clipboard; }).catch(error => notice(error.message, 'error'));
 };
 const zone = byId('dropZone');
-document.addEventListener('dragover', event => { event.preventDefault(); zone.classList.add('active'); });
+async function importFiles(files, paths = []) {
+  const uploads = [];
+  for (const file of files) {
+    const localPath = window.classic.pathForFile(file);
+    if (localPath) paths.push(localPath);
+    else uploads.push(file);
+  }
+  if (paths.length) await invoke('drop', { paths: [...new Set(paths)] });
+  let uploaded = 0;
+  const failures = [];
+  for (const file of uploads) {
+    const form = new FormData();
+    form.append('file', file);
+    try {
+      const reply = await fetch('upload', { method: 'POST', body: form });
+      if (!reply.ok) throw Error(await reply.text());
+      uploaded++;
+    } catch (error) {
+      failures.push(file.name + ': ' + error.message);
+    }
+  }
+  if (uploads.length) {
+    await refresh();
+    notice(uploaded + ' file(s) added. ' + failures.join(' '), failures.length ? 'error' : '');
+  }
+}
+
+document.addEventListener('dragover', event => {
+  if (!event.dataTransfer.types.includes('Files')) return;
+  event.preventDefault();
+  zone.classList.add('active');
+});
 document.addEventListener('dragleave', () => zone.classList.remove('active'));
 document.addEventListener('drop', event => {
   event.preventDefault();
   zone.classList.remove('active');
-  const paths = [...event.dataTransfer.files].map(window.classic.pathForFile).filter(Boolean);
-  if (paths.length) invoke('drop', { paths }).catch(error => notice(error.message, 'error'));
+  importFiles([...event.dataTransfer.files]).catch(error => notice(error.message, 'error'));
+});
+document.addEventListener('paste', async event => {
+  if (!event.clipboardData) return;
+  const files = [...event.clipboardData.files];
+  const editing = event.target instanceof Element
+    && event.target.closest('textarea, input, [contenteditable="true"]');
+  if (!files.length && editing) return;
+  const text = event.clipboardData.getData('text/plain');
+  event.preventDefault();
+  try {
+    const paths = !files.length ? await window.classic.clipboardFiles().catch(error => {
+      if (!text) throw error;
+      return [];
+    }) : [];
+    if (files.length || paths.length) {
+      await importFiles(files, paths);
+    } else if (text) {
+      location.hash = 'clipboard';
+      navigate();
+      const editor = byId('clipboardText');
+      editor.setRangeText(text, editor.selectionStart, editor.selectionEnd, 'end');
+      editor.focus();
+    }
+  } catch (error) { notice(error.message, 'error'); }
 });
 byId('refreshFiles').onclick = refresh;
 byId('filesRoot').onclick = refresh;

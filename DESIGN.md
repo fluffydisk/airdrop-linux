@@ -159,7 +159,7 @@
 
 A quiet, legible Linux workspace. Task clarity and familiar controls carry the identity: Airdrop's paper plane, restrained blue actions, ruled groups, and readable system type. Technical-publication discipline informs headings and annotations without imitating a terminal.
 
-This system describes the Electron desktop application. The separate mobile PWA retains its existing presentation. Light and dark themes use semantic foreground/background pairs; purple, green, and orange are user-selected accent alternatives.
+This system describes the Linux desktop workspace. Light and dark themes use semantic foreground/background pairs; purple, green, and orange are user-selected accent alternatives.
 
 **Key Characteristics:**
 - Paper-plane identity and restrained action color.
