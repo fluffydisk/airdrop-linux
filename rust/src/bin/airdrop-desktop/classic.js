@@ -1,0 +1,141 @@
+'use strict';
+const byId = id => document.getElementById(id);
+const views = ['transfer', 'files', 'clipboard', 'settings'];
+let snapshot = {};
+let savedClipboard = '';
+let fileSignature = '';
+let refreshing = false;
+let grid = true;
+
+function navigate() {
+  const requested = location.hash.slice(1);
+  const view = views.includes(requested) ? requested : 'transfer';
+  for (const name of views) byId('view-' + name).hidden = name !== view;
+  for (const button of document.querySelectorAll('nav [data-view]')) {
+    const selected = button.dataset.view === view;
+    button.classList.toggle('selected', selected);
+    if (selected) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  byId('viewLabel').textContent = view[0].toUpperCase() + view.slice(1);
+}
+
+function notice(text, kind = '') {
+  const banner = byId('workspaceNotice');
+  banner.textContent = text;
+  banner.dataset.kind = kind;
+  banner.hidden = !text;
+}
+
+async function invoke(action, fields = {}) {
+  const reply = await fetch('action', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, ...fields }),
+  });
+  if (!reply.ok) throw Error('Unable to complete this action.');
+  await refresh();
+}
+
+function updateFiles(files) {
+  const signature = JSON.stringify(files);
+  if (signature === fileSignature) return;
+  fileSignature = signature;
+  const items = byId('files');
+  items.replaceChildren(...files.map(file => {
+    const item = document.createElement('div');
+    item.className = 'explorer-item';
+    item.innerHTML = '<span class="explorer-symbol"><svg aria-hidden="true"><use href="#i-file"/></svg></span><div class="explorer-details"><span class="explorer-name"></span><small></small></div><button>Save a copy</button>';
+    const name = item.querySelector('.explorer-name');
+    name.textContent = name.title = file.name;
+    item.querySelector('small').textContent = file.size + ' bytes';
+    item.querySelector('button').onclick = () => invoke('save-file', { name: file.name }).catch(error => notice(error.message, 'error'));
+    return item;
+  }));
+  if (!files.length) {
+    const empty = document.createElement('div');
+    empty.className = 'explorer-empty';
+    empty.textContent = 'No files shared yet.';
+    items.append(empty);
+  }
+}
+
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const reply = await fetch('state', { cache: 'no-store' });
+    if (!reply.ok) throw Error('Workspace state is unavailable.');
+    const next = await reply.json();
+    if (!('onboarded' in snapshot) && !next.onboarded) location.hash = 'settings';
+    if (next.notice !== snapshot.notice && next.notice) notice(next.notice);
+    snapshot = next;
+    byId('deviceName').textContent = next.device;
+    byId('sharingStatus').textContent = next.share ? 'Connected' : next.connecting ? 'Connecting…' : 'Local workspace';
+    byId('sharingStatus').dataset.status = next.share ? 'ready' : next.connecting ? 'connecting' : 'offline';
+    document.documentElement.dataset.theme = next.theme;
+    byId('connectionMessage').textContent = next.message || 'Connect Tailscale to share with your devices.';
+    byId('systemWarning').textContent = next.warning;
+    byId('systemWarning').hidden = !next.warning;
+    byId('connect').hidden = next.connecting;
+    byId('login').hidden = !next.login;
+    byId('copyLink').hidden = !next.share;
+    byId('copyDirect').hidden = !next.direct || next.direct === next.share;
+    byId('dns').hidden = !['needs-https', 'https-unavailable'].includes(next.state);
+    byId('disconnect').hidden = !next.connecting;
+    byId('local').hidden = next.onboarded;
+    const clipboard = byId('clipboardText');
+    if (clipboard.value === savedClipboard) clipboard.value = savedClipboard = next.clipboard;
+    updateFiles(next.files);
+  } catch (error) { notice(error.message, 'error'); }
+  finally { refreshing = false; }
+}
+
+for (const button of document.querySelectorAll('[data-view]')) button.onclick = () => { location.hash = button.dataset.view; };
+for (const button of document.querySelectorAll('[data-action]')) button.onclick = () => {
+  invoke(button.dataset.action).then(() => {
+    if (button.dataset.action === 'local') location.hash = 'transfer';
+  }).catch(error => notice(error.message, 'error'));
+};
+const copy = async (text, confirmation) => {
+  try { if (text) { await navigator.clipboard.writeText(text); notice(confirmation); } }
+  catch { notice('Could not copy to the clipboard.', 'error'); }
+};
+byId('copyLink').onclick = () => copy(snapshot.share, 'Workspace link copied.');
+byId('copyDirect').onclick = () => copy(snapshot.direct, 'Direct IP link copied.');
+byId('copyClipboard').onclick = () => copy(byId('clipboardText').value, 'Text copied.');
+byId('pasteClipboard').onclick = async () => {
+  try { byId('clipboardText').value = await navigator.clipboard.readText(); }
+  catch { notice('Could not read the clipboard.', 'error'); }
+};
+byId('loadClipboard').onclick = async () => {
+  await refresh();
+  byId('clipboardText').value = savedClipboard = snapshot.clipboard || '';
+};
+byId('saveClipboard').onclick = () => {
+  const text = byId('clipboardText').value;
+  invoke('save-clipboard', { text }).then(() => { savedClipboard = snapshot.clipboard; }).catch(error => notice(error.message, 'error'));
+};
+const zone = byId('dropZone');
+document.addEventListener('dragover', event => { event.preventDefault(); zone.classList.add('active'); });
+document.addEventListener('dragleave', () => zone.classList.remove('active'));
+document.addEventListener('drop', event => {
+  event.preventDefault();
+  zone.classList.remove('active');
+  const paths = [...event.dataTransfer.files].map(window.classic.pathForFile).filter(Boolean);
+  if (paths.length) invoke('drop', { paths }).catch(error => notice(error.message, 'error'));
+});
+byId('refreshFiles').onclick = refresh;
+byId('filesRoot').onclick = refresh;
+byId('switchFileView').onclick = () => {
+  grid = !grid;
+  byId('files').className = 'explorer-items ' + (grid ? 'explorer-grid' : 'explorer-list');
+};
+byId('themeToggle').onclick = () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  invoke('theme', { theme: next }).catch(error => notice(error.message, 'error'));
+};
+window.addEventListener('hashchange', navigate);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+navigate();
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 1000);

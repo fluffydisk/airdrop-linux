@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-accent="purple">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Airdrop</title>
+<link rel="stylesheet" href="style.css"><link rel="stylesheet" href="explorer.css"><script src="desktop.js" defer></script></head>
+<body>
+<a class="skip-link" href="#mainContent">Skip to workspace</a>
+<!-- ICONS -->
+<div class="app-shell">
+<aside class="sidebar">
+  <a class="brand" href="#transfer" aria-label="Airdrop home"><span class="brand-mark"><svg aria-hidden="true"><use href="#i-send"/></svg></span><span>Airdrop<span class="brand-caption">For Linux</span></span></a>
+  <nav aria-label="Main navigation">
+    <button class="nav-item" data-view="transfer"><svg aria-hidden="true"><use href="#i-grid"/></svg>Transfer</button>
+    <button class="nav-item" data-view="files"><svg aria-hidden="true"><use href="#i-folder"/></svg>Files</button>
+    <button class="nav-item" data-view="clipboard"><svg aria-hidden="true"><use href="#i-file"/></svg>Clipboard</button>
+    <button class="nav-item" data-view="settings"><svg aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
+  </nav>
+  <div class="sidebar-bottom">
+    <button class="nav-item" data-action="folder"><svg aria-hidden="true"><use href="#i-folder"/></svg>Shared folder<svg class="trailing" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+    <button class="nav-item" data-action="browser"><svg aria-hidden="true"><use href="#i-arrow"/></svg>Open web app</button>
+    <div class="device-card"><span class="device-icon"><svg aria-hidden="true"><use href="#i-monitor"/></svg></span><div><strong id="deviceName">This computer</strong><span>Your local workspace</span></div><span class="device-dot"></span></div>
+  </div>
+</aside>
+<div class="workspace">
+  <header class="topbar"><span class="breadcrumb">Workspace <span>/</span> <strong id="viewLabel">Transfer</strong></span><div class="topbar-actions">
+    <button class="connection connection-button" id="sharingStatus" data-view="settings" aria-label="Open connection settings">Local workspace</button>
+    <span class="connection" id="health" data-status="ready" role="status">Local workspace ready</span>
+    <button class="icon-button" id="themeToggle" aria-label="Switch theme" title="Switch theme"><svg aria-hidden="true"><use href="#i-sun"/></svg></button>
+  </div></header>
+  <main id="mainContent" tabindex="-1">
+    <section class="view" id="view-transfer">
+      <div class="page-heading"><h1>Transfer</h1><p>Share with your connected devices. Keep your files close.</p></div>
+      <p id="transferDestination">Destination: Airdrop/</p>
+      <div id="dropZone" class="drop-zone" role="group" aria-label="Drop or choose files">
+        <div class="drop-orbit" aria-hidden="true"><div class="upload-symbol"><svg><use href="#i-upload"/></svg></div></div>
+        <h2>Share files</h2><p>Drop files here or choose files from your computer.</p>
+        <button class="button button-primary" data-action="choose">Choose files<svg class="button-arrow" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+      </div>
+    </section>
+    <section class="view" id="view-files" hidden>
+      <div class="page-heading"><h1>Files</h1><p>Browse and save your shared files.</p></div>
+      <div class="explorer" aria-label="Shared files">
+        <div class="explorer-toolbar">
+          <button data-action="choose">Upload</button>
+          <button id="refreshFiles" aria-label="Refresh files"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button>
+          <button id="switchFileView">Grid / List</button>
+          <button data-action="folder">Open folder location</button>
+        </div>
+        <nav class="explorer-crumbs" aria-label="Folder path"><button id="filesRoot">Airdrop</button></nav>
+        <div id="files" class="explorer-items explorer-grid" role="group"></div>
+      </div>
+    </section>
+    <div class="result" id="workspaceNotice" role="status" hidden></div>
+    <section class="view" id="view-clipboard" hidden>
+      <div class="page-heading"><h1>Clipboard</h1><p>Paste text from this computer, or pick up text shared by another device.</p></div>
+      <section class="settings-card">
+        <label class="field-label" for="clipboardText">Clipboard text</label>
+        <textarea id="clipboardText" rows="10" placeholder="Paste or type text to share…" spellcheck="false"></textarea>
+        <div class="clipboard-actions">
+          <button class="button" id="pasteClipboard">Paste from computer</button>
+          <button class="button" id="loadClipboard">Load shared text</button>
+          <button class="button" id="copyClipboard">Copy to computer</button>
+          <button class="button button-primary" id="saveClipboard">Share text</button>
+        </div>
+        <p class="field-help">Share text replaces the shared clipboard on your devices. Load shared text replaces the text in this editor. Text only, up to 1 MiB.</p>
+      </section>
+    </section>
+    <section class="view" id="view-settings" hidden>
+      <div class="page-heading"><h1>Settings</h1></div>
+      <details class="settings-card" open><summary>Device connection</summary>
+        <h2>Tailscale</h2><p id="connectionMessage" role="status"></p><p class="field-help" id="systemWarning" hidden></p>
+        <div class="clipboard-actions">
+          <button class="button button-primary" id="connect" data-action="connect">Connect Tailscale</button>
+          <button class="button" id="login" data-action="login" hidden>Open Tailscale sign-in</button>
+          <button class="button" id="copyLink" hidden>Copy workspace link</button>
+          <button class="button" id="copyDirect" hidden>Copy direct IP link</button>
+          <button class="button" id="dns" data-action="dns" hidden>Open tailnet DNS settings</button>
+          <button class="button" id="disconnect" data-action="disconnect" hidden>Disconnect</button>
+          <button class="text-button" id="local" data-action="local">Use local workspace</button>
+        </div>
+      </details>
+    </section>
+  </main>
+</div>
+</div>
+</body></html>

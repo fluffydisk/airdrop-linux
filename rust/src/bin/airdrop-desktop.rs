@@ -1,3 +1,5 @@
+#[path = "airdrop-desktop/classic.rs"]
+mod classic;
 #[path = "airdrop-desktop/connection.rs"]
 mod connection;
 
@@ -24,6 +26,8 @@ struct Preferences {
     onboarded: bool,
     reconnect: bool,
     node: String,
+    #[serde(default)]
+    theme: Option<String>,
 }
 
 struct Desktop {
@@ -71,6 +75,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("Usage: airdrop-desktop [--data-dir DIRECTORY]".into()),
     };
     let app = Desktop::new(root)?;
+    let shell = std::env::current_exe()?.with_file_name("classic");
+    if shell.join("electron").is_file() {
+        return classic::run(app, &shell);
+    }
     let options = eframe::NativeOptions {
         // EGL swap with vsync can wait for a frame callback on a hidden surface.
         // Repaint scheduling below limits idle rendering without that wait.
@@ -128,6 +136,7 @@ impl Desktop {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Preferences {
                 onboarded: false,
                 reconnect: false,
+                theme: None,
                 node: format!(
                     "airdrop-{}",
                     &uuid::Uuid::new_v4().simple().to_string()[..12]

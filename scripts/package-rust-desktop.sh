@@ -19,6 +19,24 @@ mkdir -p "$bundle/bin"
 
 cargo build --locked --release --features desktop --bin airdrop-desktop
 install -m 755 "${CARGO_TARGET_DIR:-target}/release/airdrop-desktop" "$bundle/bin/airdrop-desktop"
+case "$architecture" in
+  x86_64) electron_arch=x64 ;;
+  aarch64) electron_arch=arm64 ;;
+esac
+electron_version="$(node -p 'require("./desktop/package-lock.json").packages["node_modules/electron"].version')"
+electron_zip="$PWD/.cache/electron-v$electron_version-linux-$electron_arch.zip"
+classic="$bundle/bin/classic"
+mkdir -p "$classic"
+if [[ -f "$electron_zip" ]]; then
+  unzip -q "$electron_zip" -d "$classic"
+else
+  npm ci --prefix desktop
+  electron_binary="$(node -p 'require("./desktop/node_modules/electron")')"
+  cp -R "$(dirname "$electron_binary")/." "$classic/"
+fi
+mkdir -p "$classic/resources/app"
+cp packaging/classic-desktop/* "$classic/resources/app/"
+install -m 644 ui/icon-192.png "$classic/resources/app/icon-192.png"
 node -e 'require("./scripts/build-tsnet").build({target: process.argv[1]}).catch(error => {
   console.error(error.message); process.exitCode = 1;
 })' "$bundle/bin/airdrop-tsnet"
