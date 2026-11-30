@@ -1,0 +1,48 @@
+name: Add benchmark to the v2.0.0 release notes
+
+on:
+  push:
+    branches: [release/v2-benchmark-notes]
+    paths: ['docs/releases/v2.0.0-benchmark-tr.md', '.github/workflows/update-v2-benchmark-notes.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v2-benchmark-notes
+
+jobs:
+  notes:
+    if: github.repository == 'fluffydisk/airdrop-linux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Append and verify the benchmark notes
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=v2.0.0
+          report=docs/releases/v2.0.0-benchmark-tr.md
+          before="$RUNNER_TEMP/release-before.json"
+          after="$RUNNER_TEMP/release-after.json"
+          notes="$RUNNER_TEMP/release-notes.md"
+          test "$(git ls-remote origin refs/tags/v2.0.0 | cut -f1)" = "6e2331fcfd65c7993e9102c9cb485462cb34b122"
+          gh release view "$tag" --json tagName,name,isDraft,isPrerelease,assets,body > "$before"
+          jq -e --arg tag "$tag" '.tagName == $tag and .isDraft == false and .isPrerelease == false' "$before" >/dev/null
+          jq -r '.body' "$before" > "$notes"
+          if ! grep -Fqx '## v1.10.3 ile performans karşılaştırması' "$notes"; then
+            printf '\n' >> "$notes"
+            cat "$report" >> "$notes"
+            gh release edit "$tag" --notes-file "$notes"
+          fi
+          gh release view "$tag" --json tagName,name,isDraft,isPrerelease,assets,body > "$after"
+          snapshot='del(.body) | .assets |= (map({id,name,size,url}) | sort_by(.name))'
+          diff -u <(jq -S "$snapshot" "$before") <(jq -S "$snapshot" "$after")
+          jq -e --rawfile report "$report" '.body | contains($report | sub("\n+$"; ""))' "$after" >/dev/null
