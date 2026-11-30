@@ -28,9 +28,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev unzip
+      - name: Download the verified classic UI runtime
+        run: |
+          archive=electron-v44.10.2-linux-x64.zip
+          mkdir -p .cache
+          curl --fail --location --retry 3 \
+            "https://github.com/electron/electron/releases/download/v44.10.2/$archive" \
+            --output ".cache/$archive"
+          printf '%s  %s\n' d2f9319dc81d6786c684a80f63d728421761f55a27a3ae3bd373250f0f40fdca ".cache/$archive" |
+            sha256sum --check
       - name: Build and verify archive
         run: |
-          bash scripts/package-rust-desktop.sh "$RUNNER_TEMP/airdrop-preview"
+          diagnostics="$RUNNER_TEMP/airdrop-preview-build.log"
+          if ! bash -x scripts/package-rust-desktop.sh "$RUNNER_TEMP/airdrop-preview" > "$diagnostics" 2>&1; then
+            tail -n 35 "$diagnostics"
+            summary="$(tail -n 20 "$diagnostics" | cut -c1-300 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g;s/\r/%0D/g')"
+            printf '::error title=Desktop packaging failed::%s\n' "$summary"
+            exit 1
+          fi
+          tail -n 3 "$diagnostics"
           cd "$RUNNER_TEMP/airdrop-preview"
           sha256sum airdrop-linux-rust-x86_64.tar.gz > SHA256SUMS
           tar -xzf airdrop-linux-rust-x86_64.tar.gz
