@@ -1,0 +1,21 @@
+name: Stop the superseded v2 build
+on:
+  push:
+    branches: [release/hold-v2-classic]
+permissions:
+  actions: write
+jobs:
+  stop:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Stop the classic desktop release run
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run=46426858373
+          test "$(gh run view "$run" --json headSha --jq .headSha)" = 4125c68aea2d67c629936fe6215c68c47e0f6f38
+          if [[ "$(gh run view "$run" --json status --jq .status)" != completed ]]; then
+            gh run cancel "$run"
+          fi
