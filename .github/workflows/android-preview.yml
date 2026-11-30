@@ -1,0 +1,77 @@
+name: Build the Android APK preview
+
+on:
+  push:
+    branches: [android/preview]
+    paths: ['android/**', 'network/tsnet/**', '.github/workflows/android-preview.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airdrop-android-preview
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'fluffydisk/airdrop-linux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: network/tsnet/go.sum
+      - name: Install Android SDK components
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+      - name: Test the mobile workspace protocol
+        working-directory: network/tsnet
+        run: go test -mod=readonly -timeout 120s ./...
+      - name: Build and verify the signed APK
+        run: |
+          bash android/build.sh "$RUNNER_TEMP/preview/airdrop-android-0.1.0.apk"
+          cd "$RUNNER_TEMP/preview"
+          sha256sum airdrop-android-0.1.0.apk > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk-preview
+          path: ${{ runner.temp }}/preview/
+          if-no-files-found: error
+
+  preview:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk-preview
+      - name: Publish the downloadable Android preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS
+          tag=android-v0.1.0
+          if gh release view "$tag" > /dev/null 2>&1; then
+            exit 0
+          fi
+          cat > notes.md <<'NOTES'
+          Android 8+ için Airdrop önizlemesi. APK ARM64 ve x86_64 içerir.
+
+          Uygulamayı açıp Tailscale oturumunu tamamla. Linux v2’den çalışma alanı bağlantısını kopyala ve Android’de Transfer ekranına yapıştır. Dosya göndermek için **Choose file to send**, indirmek için **Receive** düğmesini kullan. Telefonun paylaşım bağlantısı **Files** sekmesinden açılır.
+
+          Adımlar ve derleme açıklaması [Android kılavuzunda](https://github.com/fluffydisk/airdrop-linux/blob/android-v0.1.0/android/README.md) yer alıyor.
+          NOTES
+          gh release create "$tag" airdrop-android-0.1.0.apk SHA256SUMS --target "$GITHUB_SHA" \
+            --title 'Airdrop Android 0.1.0 Önizleme' --notes-file notes.md --prerelease --latest=false
