@@ -72,11 +72,30 @@ func Start(root string) (*Node, error) {
 	quiet := func(string, ...any) {}
 	server := &tsnet.Server{Dir: state, Hostname: string(hostname), Logf: quiet, UserLogf: quiet}
 	ctx, cancel := context.WithCancel(context.Background())
-	node := &Node{server: server, client: NewClient(server.Dial), inbox: inbox, ctx: ctx,
+	node := &Node{server: server, inbox: inbox, ctx: ctx,
 		cancel: cancel, done: make(chan struct{}), state: Status{State: "Starting"},
 		networkChanged: make(chan struct{}, 1)}
+	node.client = NewClient(node.dialPeer)
 	go node.run()
 	return node, nil
+}
+
+func (n *Node) dialPeer(ctx context.Context, network, address string) (net.Conn, error) {
+	if n.Status().State != "Running" {
+		return nil, errors.New("Connect to your tailnet first")
+	}
+	dialer, ok := n.server.Sys().Dialer.GetOK()
+	if !ok {
+		return nil, errors.New("Tailscale is still connecting")
+	}
+	peer, routed, err := dialer.UserDialPlan(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	if !routed || !tailnetV4.Contains(peer.Addr()) && !tailnetV6.Contains(peer.Addr()) {
+		return nil, errors.New("That workspace is outside your tailnet")
+	}
+	return dialer.UserDial(ctx, network, peer.String())
 }
 
 func token() string {
@@ -102,6 +121,9 @@ func (n *Node) run() {
 		ctx, cancel := context.WithTimeout(n.ctx, 5*time.Second)
 		status, err := client.Status(ctx)
 		if err == nil {
+			if status.BackendState == "Running" {
+				requestedLogin = false
+			}
 			if status.BackendState == "NeedsLogin" && status.AuthURL == "" && !requestedLogin {
 				requestedLogin = client.StartLoginInteractive(ctx) == nil
 			}

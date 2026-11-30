@@ -30,7 +30,9 @@ jobs:
           go-version: '1.27.3'
           cache-dependency-path: network/tsnet/go.sum
       - name: Install Android SDK components
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+        run: |
+          bash android/setup-sdk.sh "$RUNNER_TEMP/airdrop-android-sdk"
+          printf 'ANDROID_HOME=%s\n' "$RUNNER_TEMP/airdrop-android-sdk" >> "$GITHUB_ENV"
       - name: Test the mobile workspace protocol
         working-directory: network/tsnet
         run: go test -mod=readonly -timeout 120s ./...
