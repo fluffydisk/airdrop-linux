@@ -51,3 +51,111 @@ jobs:
           name: flatpak-candidate
           path: ${{ runner.temp }}/staged/
           if-no-files-found: error
+
+  preserve-public-packages:
+    if: github.ref == 'refs/heads/main' && github.repository == 'fluffydisk/airdrop-linux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Preserve the signed APT and RPM repositories
+        run: |
+          python3 scripts/mirror-native-pages.py "$RUNNER_TEMP/public"
+          tar -cf "$RUNNER_TEMP/native-pages.tar" -C "$RUNNER_TEMP/public" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-pages
+          path: ${{ runner.temp }}/native-pages.tar
+          if-no-files-found: error
+
+  publish:
+    needs: [candidate, preserve-public-packages]
+    if: github.ref == 'refs/heads/main' && github.repository == 'fluffydisk/airdrop-linux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: package-publishing
+    permissions:
+      contents: read
+      pages: write
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2c7a3c26e98f097d50a9ff248e1da9acf55d22ef
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: flatpak-candidate
+          path: staged
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-pages
+          path: staged
+      - name: Verify the tested candidate before using the protected environment
+        run: |
+          set -euo pipefail
+          (cd staged && sha256sum --check candidate.tar.sha256)
+          mkdir -p "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/public"
+          tar -xf staged/candidate.tar -C "$RUNNER_TEMP/candidate"
+          tar -xf staged/native-pages.tar -C "$RUNNER_TEMP/public"
+          jq -e --arg sha "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" \
+            '.source_commit==$sha and .build_run==$run and (.version | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$RUNNER_TEMP/candidate/candidate.json"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak ostree gnupg gpgv
+      - name: Sign the existing Flatpak channel with its established key
+        env:
+          REPOSITORY_SIGNING_KEY: ${{ secrets.REPOSITORY_SIGNING_KEY }}
+          REPOSITORY_SIGNING_PASSPHRASE: ${{ secrets.REPOSITORY_SIGNING_PASSPHRASE }}
+          SIGNING_KEY_FINGERPRINT: ${{ vars.SIGNING_KEY_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test "$SIGNING_KEY_FINGERPRINT" = 6513D70958397F60D3787A0CB93F4FC1E97CF3AE
+          test -n "$REPOSITORY_SIGNING_KEY"
+          export GNUPGHOME="$RUNNER_TEMP/airdrop-signing"
+          mkdir -m 700 "$GNUPGHOME"
+          trap 'gpgconf --kill gpg-agent || true; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s' "$REPOSITORY_SIGNING_KEY" | gpg --batch --import
+          passfile="$GNUPGHOME/passphrase"
+          (umask 077; printf '%s' "$REPOSITORY_SIGNING_PASSPHRASE" > "$passfile")
+          printf 'allow-preset-passphrase\ndefault-cache-ttl 7200\nmax-cache-ttl 7200\n' > "$GNUPGHOME/gpg-agent.conf"
+          gpgconf --kill gpg-agent
+          printf probe | gpg --batch --yes --pinentry-mode loopback --passphrase-file "$passfile" \
+            --local-user "$SIGNING_KEY_FINGERPRINT" --sign > "$GNUPGHOME/probe.gpg"
+          rm -- "$passfile"
+          python3 scripts/flatpak_channel.py --candidate "$RUNNER_TEMP/candidate" --public "$RUNNER_TEMP/public" \
+            --fingerprint "$SIGNING_KEY_FINGERPRINT"
+          python3 scripts/check-pages-tree.py "$RUNNER_TEMP/public"
+      - uses: actions/upload-pages-artifact@v3
+        id: pages
+        with:
+          path: ${{ runner.temp }}/public
+      - name: Verify the Pages artifact is registered
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/wait-pages-artifact.sh "${{ steps.pages.outputs.artifact_id }}"
+      - uses: actions/deploy-pages@v4
+      - name: Verify the deployed channel and the v1 update checker
+        run: |
+          set -euo pipefail
+          base=https://fluffydisk.github.io/airdrop-linux
+          verification="$RUNNER_TEMP/flatpak-live"
+          export EXPECTED_VERSION="$(jq -er .version "$RUNNER_TEMP/candidate/candidate.json")"
+          mkdir "$verification"
+          for attempt in {1..20}; do
+            curl -fsSL --retry 3 "$base/flatpak-channel.json?run=$GITHUB_RUN_ID" -o "$verification/flatpak-channel.json"
+            if jq -e --arg sha "$GITHUB_SHA" --arg version "$EXPECTED_VERSION" '.source_commit==$sha and .version==$version' "$verification/flatpak-channel.json" >/dev/null; then break; fi
+            sleep 10
+          done
+          curl -fsSL --retry 3 "$base/flatpak-channel.json.asc?run=$GITHUB_RUN_ID" -o "$verification/flatpak-channel.json.asc"
+          gpgv --keyring "$RUNNER_TEMP/public/airdrop-linux.gpg" "$verification/flatpak-channel.json.asc" "$verification/flatpak-channel.json"
+          cmp "$verification/flatpak-channel.json" "$RUNNER_TEMP/public/flatpak-channel.json"
+          node - <<'JS'
+          const { check } = require('./desktop/flatpak-updates');
+          check({ read: async () => '{"version":"1.10.3","revision":0}' }).then(result => {
+            if (result.status !== 'available' || result.version !== process.env.EXPECTED_VERSION) throw Error(JSON.stringify(result));
+            console.log(result.message, result.version);
+          }).catch(error => { console.error(error); process.exitCode = 1; });
+          JS

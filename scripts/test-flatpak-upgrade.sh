@@ -50,5 +50,6 @@ process=$!
 trap 'flatpak kill "$app" || true; wait "$process" || true; cat "${RUNNER_TEMP:-/tmp}/airdrop-flatpak-desktop.log"' EXIT
 timeout 35s xdotool search --sync --onlyvisible --name '^Airdrop · Send files$'
 SH
+test -f "$data/workspace.lock"
 test "$(cat "$data/files/keep.txt")" = 'Existing file'
 test "$(cat "$data/files/.clipboard.txt")" = 'Existing clipboard'

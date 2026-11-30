@@ -32,6 +32,10 @@ async function clipboardFiles() {
 }
 
 app.setName('Airdrop Linux');
+if (process.env.FLATPAK_ID === 'io.github.fluffydisk.airdrop-linux') {
+  app.setDesktopName(process.env.FLATPAK_ID + '.desktop');
+  app.commandLine.appendSwitch('class', process.env.FLATPAK_ID);
+}
 app.on('window-all-closed', () => app.quit());
 app.whenReady().then(() => {
   const local = 'persist:airdrop-classic';
