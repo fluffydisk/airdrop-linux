@@ -1,7 +1,6 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use airdrop_workspace::demo::tailnet_origin;
@@ -10,9 +9,10 @@ use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::watch;
 use url::Url;
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Event {
     pub state: String,
@@ -125,7 +125,7 @@ fn https(value: &str) -> Option<Url> {
 
 pub struct Connection {
     child: Child,
-    events: Receiver<Event>,
+    events: watch::Receiver<Option<Event>>,
     deadline: Option<Instant>,
 }
 
@@ -161,12 +161,13 @@ impl Connection {
             return Err(error);
         }
         let stdout = child.stdout.take().expect("piped output");
-        let (tx, events) = mpsc::sync_channel(16);
+        // Keep draining the helper even when a hidden window stops repainting.
+        let (tx, events) = watch::channel(None);
         std::thread::spawn(move || {
             let input = BufReader::new(stdout);
             for line in input.lines().map_while(Result::ok) {
                 if let Ok(event) = serde_json::from_str(&line)
-                    && tx.send(event).is_err()
+                    && tx.send(Some(event)).is_err()
                 {
                     break;
                 }
@@ -191,10 +192,11 @@ impl Connection {
         {
             let _ = self.child.kill();
         }
-        Ok((
-            self.events.try_iter().last(),
-            self.child.try_wait()?.is_some(),
-        ))
+        let event = match self.events.has_changed() {
+            Ok(false) => None,
+            _ => self.events.borrow_and_update().clone(),
+        };
+        Ok((event, self.child.try_wait()?.is_some()))
     }
 
     pub fn stopping(&self) -> bool {

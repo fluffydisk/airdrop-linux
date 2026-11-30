@@ -27,7 +27,7 @@ struct Preferences {
 }
 
 struct Desktop {
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
     _instance: File,
     root: PathBuf,
     folder: PathBuf,
@@ -43,10 +43,18 @@ struct Desktop {
     files: Vec<Entry>,
     clipboard: String,
     clipboard_saved: String,
+    clipboard_revision: u64,
     notice: String,
     refresh_at: Instant,
+    snapshot: Option<mpsc::Receiver<Snapshot>>,
     jobs: mpsc::Sender<String>,
     results: mpsc::Receiver<String>,
+}
+
+struct Snapshot {
+    files: Option<Vec<Entry>>,
+    clipboard: Option<String>,
+    clipboard_revision: u64,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -64,6 +72,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let app = Desktop::new(root)?;
     let options = eframe::NativeOptions {
+        // EGL swap with vsync can wait for a frame callback on a hidden surface.
+        // Repaint scheduling below limits idle rendering without that wait.
+        vsync: false,
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
             .with_inner_size([830.0, 660.0])
@@ -148,7 +159,7 @@ impl Desktop {
             tokio::sync::watch::channel(SystemTailscale::Inactive);
         runtime.spawn(watch_system_tailscale(system_updates));
         let mut app = Self {
-            _runtime: runtime,
+            runtime,
             _instance: lock,
             root,
             folder,
@@ -164,8 +175,10 @@ impl Desktop {
             files: Vec::new(),
             clipboard: String::new(),
             clipboard_saved: String::new(),
+            clipboard_revision: 0,
             notice: String::new(),
             refresh_at: Instant::now(),
+            snapshot: None,
             jobs,
             results,
         };
@@ -257,24 +270,55 @@ impl Desktop {
         if let Some(result) = self.results.try_iter().last() {
             self.notice = result;
         }
-        if self.refresh_at <= Instant::now() {
-            self.refresh_at = Instant::now() + Duration::from_secs(1);
-            if let Ok(mut files) = self.store.list("") {
-                files.retain(|file| file.kind == "file");
-                sort_entries(&mut files);
-                self.files = files;
-            }
-            if self.clipboard == self.clipboard_saved
-                && let Ok(bytes) = self.store.read_clipboard()
-                && let Ok(text) = String::from_utf8(bytes)
-            {
-                self.clipboard = text.clone();
-                self.clipboard_saved = text;
-            }
-        }
         if !self.preferences.onboarded && self.event.share_url(&self.path).is_some() {
             self.preferences.onboarded = true;
             self.save_preferences();
+        }
+    }
+
+    fn refresh_workspace(&mut self, foreground: bool) {
+        if let Some(result) = self.snapshot.as_ref().map(mpsc::Receiver::try_recv) {
+            match result {
+                Ok(snapshot) => {
+                    self.snapshot = None;
+                    if let Some(files) = snapshot.files {
+                        self.files = files;
+                    }
+                    if self.clipboard_revision == snapshot.clipboard_revision
+                        && self.clipboard == self.clipboard_saved
+                        && let Some(text) = snapshot.clipboard
+                    {
+                        self.clipboard = text.clone();
+                        self.clipboard_saved = text;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.snapshot = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if foreground && self.snapshot.is_none() && self.refresh_at <= Instant::now() {
+            self.refresh_at = Instant::now() + Duration::from_secs(1);
+            let (sender, receiver) = mpsc::channel();
+            self.snapshot = Some(receiver);
+            let store = self.store.clone();
+            let clipboard_revision = self.clipboard_revision;
+            self.runtime.spawn_blocking(move || {
+                let files = store.list("").ok().map(|mut files| {
+                    files.retain(|file| file.kind == "file");
+                    sort_entries(&mut files);
+                    files
+                });
+                let clipboard = match store.read_clipboard() {
+                    Ok(bytes) => String::from_utf8(bytes).ok(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Some(String::new()),
+                    Err(_) => None,
+                };
+                let _ = sender.send(Snapshot {
+                    files,
+                    clipboard,
+                    clipboard_revision,
+                });
+            });
         }
     }
 
@@ -421,7 +465,12 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
-        context.request_repaint_after(Duration::from_millis(250));
+        let foreground =
+            context.input(|input| input.focused && input.viewport().minimized != Some(true));
+        self.refresh_workspace(foreground);
+        if foreground || self.connection.as_ref().is_some_and(Connection::stopping) {
+            context.request_repaint_after(Duration::from_millis(250));
+        }
         let dropped: Vec<_> = context.input(|input| {
             input
                 .raw
@@ -473,7 +522,11 @@ impl eframe::App for Desktop {
                     ui.horizontal_wrapped(|ui| {
                         if primary(ui, "Save clipboard").clicked() {
                             self.notice = match self.store.replace_clipboard(self.clipboard.as_bytes()) {
-                                Ok(()) => { self.clipboard_saved = self.clipboard.clone(); "Clipboard saved.".into() }
+                                Ok(()) => {
+                                    self.clipboard_revision = self.clipboard_revision.wrapping_add(1);
+                                    self.clipboard_saved = self.clipboard.clone();
+                                    "Clipboard saved.".into()
+                                }
                                 Err(error) => format!("Could not save the clipboard. {error}"),
                             };
                         }
