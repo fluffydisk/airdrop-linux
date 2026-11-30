@@ -1,0 +1,55 @@
+name: Publish Rust classic desktop preview
+
+on:
+  push:
+    branches: [preview/rust-classic-d5ae235]
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    env:
+      SOURCE_COMMIT: d5ae235dbc049d7ca8931d7355cffb729a475f25
+      PREVIEW_TAG: rust-classic-preview-d5ae235
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev unzip
+      - name: Build and verify archive
+        run: |
+          bash scripts/package-rust-desktop.sh "$RUNNER_TEMP/airdrop-preview"
+          cd "$RUNNER_TEMP/airdrop-preview"
+          sha256sum airdrop-linux-rust-x86_64.tar.gz > SHA256SUMS
+          tar -xzf airdrop-linux-rust-x86_64.tar.gz
+          ./airdrop-linux-rust/bin/airdrop-desktop --help
+          test -x ./airdrop-linux-rust/bin/airdrop-tsnet
+          test -x ./airdrop-linux-rust/bin/classic/electron
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd "$RUNNER_TEMP/airdrop-preview"
+          notes="$RUNNER_TEMP/airdrop-preview-notes.md"
+          cat > "$notes" <<'EOF'
+          Linux x86_64 için klasik Airdrop arayüzünü kullanan Rust masaüstü ön sürümü.
+
+          Arşivi açıp `airdrop-linux-rust/bin/airdrop-desktop` dosyasını çalıştır.
+          EOF
+          gh release create "$PREVIEW_TAG" airdrop-linux-rust-x86_64.tar.gz SHA256SUMS \
+            --target "$SOURCE_COMMIT" \
+            --title 'Airdrop Linux Rust · Klasik Arayüz Ön Sürümü' \
+            --notes-file "$notes" --prerelease --latest=false
