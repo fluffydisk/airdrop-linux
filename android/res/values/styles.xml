@@ -1,0 +1,12 @@
+<resources>
+    <style name="AirdropTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#164D3D</item>
+        <item name="android:windowBackground">#F5F6F0</item>
+        <item name="android:statusBarColor">#FFFEFA</item>
+        <item name="android:navigationBarColor">#F5F6F0</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>
